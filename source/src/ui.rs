@@ -1,4 +1,5 @@
-//! The mod's menu: F5 (or RB + D-pad Right on an Xbox pad) opens and closes it. It is a small
+//! The mod's menu: the menu key (F4 by default, set in the menu or the ini; or RB + D-pad Right
+//! on an Xbox pad) opens and closes it. It is a small
 //! window of its own laid over the game window (topmost, never focused, mouse passes through),
 //! drawn with plain Windows drawing, so it is the same on every runtime and never touches the
 //! game's picture. Every change applies at once and is written to protagonist-swap.ini.
@@ -7,7 +8,8 @@
 //! and under it that character's outfit and the wardrobe switch; a third card holds what is for
 //! both. "Plays as" is changed in the picker (Enter or A): a list of every character, in groups,
 //! with a search that is typed into. Left and Right on "plays as" step through the lead and the
-//! main cast only. Keyboard, Xbox pad and the mouse wheel (in the picker) drive it.
+//! main cast only, or through everyone when the "quick cycle" switch is on. Keyboard, Xbox pad
+//! and the mouse wheel (in the picker) drive it. The maker's line sits at the bottom right.
 //!
 //! How it looks was settled on a web mock-up of these two screens (mockup\before-after.html),
 //! reworked with unslop by Damir Sokolovsky (@heydamir, CC BY 4.0,
@@ -28,7 +30,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP,
+    GetAsyncKeyState, VK_BACK, VK_DOWN, VK_ESCAPE, VK_F, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::Input::XboxController::{
     XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_DPAD_DOWN, XINPUT_GAMEPAD_DPAD_LEFT, XINPUT_GAMEPAD_DPAD_RIGHT,
@@ -53,10 +55,53 @@ static OVERLAY: AtomicUsize = AtomicUsize::new(0);
 /// been typed into its search; what the mouse wheel has turned since it was last read.
 static PICK: AtomicUsize = AtomicUsize::new(0);
 static PICK_AT: AtomicUsize = AtomicUsize::new(0);
+/// The outfit picker (Enter on the outfit row): 0 closed, else lead+1; the place among its
+/// looks; and the digits typed to quick-jump to a look number.
+static OPICK: AtomicUsize = AtomicUsize::new(0);
+static OPICK_AT: AtomicUsize = AtomicUsize::new(0);
+static JUMP: Mutex<String> = Mutex::new(String::new());
 static QUERY: Mutex<String> = Mutex::new(String::new());
+/// Whether the picker's search is being typed into (Tab turns it on and off). Off: letters do
+/// nothing and D removes the favorite under the cursor; on: every letter goes into the search.
+/// This keeps D and F from fighting with the search (asked for 2026-12-08).
+static SEARCH_ON: AtomicBool = AtomicBool::new(false);
 static WHEEL: AtomicI32 = AtomicI32::new(0);
 /// Whether the menu was last driven with the pad: the key hints then name the pad's buttons.
 static PAD: AtomicBool = AtomicBool::new(false);
+/// The one change notice (asked for 2026-12-08): only the last operation is kept, so rapid
+/// switching replaces it instead of piling notices up. It shows for a moment, then the usual
+/// help line comes back.
+static TOAST: Mutex<Option<(String, std::time::Instant)>> = Mutex::new(None);
+
+fn toast(text: String) {
+    if let Ok(mut t) = TOAST.lock() {
+        *t = Some((text, std::time::Instant::now() + std::time::Duration::from_millis(1800)));
+    }
+}
+
+/// The notice still to show, if any; clears it once its moment has passed.
+fn toast_now() -> Option<String> {
+    let mut t = TOAST.lock().ok()?;
+    match t.as_ref() {
+        Some((s, until)) if std::time::Instant::now() < *until => Some(s.clone()),
+        _ => {
+            *t = None;
+            None
+        }
+    }
+}
+
+/// Whether a notice is on screen now (for the redraw when it appears or expires).
+fn toast_on() -> bool {
+    TOAST.lock().map(|t| t.as_ref().is_some_and(|(_, u)| std::time::Instant::now() < *u)).unwrap_or(false)
+}
+
+/// The notice for a change of the lead's character or outfit: their name and the outfit now.
+pub fn toast_change(lead: usize, en: &str, zh: &str) {
+    let (name, look) = (settings::character(lead).name, settings::look(lead));
+    let text = if settings::zh() { format!("{name}・服裝 {look} {}", tr(en, zh)) } else { format!("{name} · outfit {look} {}", tr(en, zh)) };
+    toast(text);
+}
 
 pub fn is_open() -> bool {
     OPEN.load(Relaxed)
@@ -64,14 +109,12 @@ pub fn is_open() -> bool {
 
 /// Whether the picker is open: every key, and the mouse wheel, is the menu's then.
 pub fn picking() -> bool {
-    OPEN.load(Relaxed) && PICK.load(Relaxed) != 0
+    OPEN.load(Relaxed) && (PICK.load(Relaxed) != 0 || OPICK.load(Relaxed) != 0)
 }
 
-/// Alpha 2.2: the "Menu key" row waits for the new key; every key is the menu's then.
-static CAPTURE: AtomicBool = AtomicBool::new(false);
-
-pub fn capturing() -> bool {
-    OPEN.load(Relaxed) && CAPTURE.load(Relaxed)
+/// Whether the outfit picker (not the character one) is open.
+fn outfit_picking() -> bool {
+    OPEN.load(Relaxed) && OPICK.load(Relaxed) != 0
 }
 
 // The colours: one neutral ramp for the surfaces and the three kinds of text, the mod's pink
@@ -104,8 +147,10 @@ const FOOT_H: i32 = 76;
 const PICK_ROWS: usize = 10;
 const PICK_TOP: i32 = HEAD_H + 12 + 36 + 4;
 const PICK_HEIGHT: i32 = PICK_TOP + PICK_ROWS as i32 * ROW_H + 4 + 44;
-/// The tallest the window gets (both cards open).
-const MOST_HEIGHT: i32 = 720;
+/// The tallest the window gets (both cards open, the quick-cycle row among them).
+const MOST_HEIGHT: i32 = 760;
+/// The maker's line at the main screen's bottom right (asked for 2026-12-08).
+const CREDIT: &str = "By : Seifer.Tong";
 
 const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     r as u32 | (g as u32) << 8 | (b as u32) << 16
@@ -113,6 +158,11 @@ const fn rgb(r: u8, g: u8, b: u8) -> u32 {
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
+}
+
+/// The menu's text in its language: Traditional Chinese or English.
+fn tr<'a>(en: &'a str, zh: &'a str) -> &'a str {
+    if settings::zh() { zh } else { en }
 }
 
 /// What can be chosen on the main screen. A lead who is themselves has only "plays as".
@@ -125,21 +175,22 @@ enum Item {
     Moves(usize),
     Places,
     Mod,
-    MenuKey,
+    Lang,
+    Quick,
+    Key,
 }
 
 /// The items under a lead's "plays as": none while the lead is themselves; the body switch only
 /// where it is offered at all, and never for the other lead (a ped of that model is that lead's).
 fn under(lead: usize) -> Vec<Item> {
     let key = settings::character(lead).key;
-    if key == 0 {
-        // Alpha 2.1: a lead as themselves can still fight like the other lead.
-        return vec![Item::Moves(lead)];
-    }
+    // Themselves: their own model's outfits can be picked too (asked for 2026-12-08); no body
+    // switch (it is already their own body).
     let mut list = vec![Item::Outfit(lead), Item::Wardrobe(lead)];
-    if settings::BODY_SWITCH && !settings::LEAD_KEYS.contains(&key) {
+    if key != 0 && settings::BODY_SWITCH && !settings::LEAD_KEYS.contains(&key) {
         list.push(Item::Body(lead));
     }
+    // Alpha 2.1: a lead as themselves can still fight like the other lead.
     list.push(Item::Moves(lead));
     list
 }
@@ -150,7 +201,7 @@ fn items() -> Vec<Item> {
         list.push(Item::Plays(lead));
         list.extend(under(lead));
     }
-    list.extend([Item::Places, Item::Mod, Item::MenuKey]);
+    list.extend([Item::Places, Item::Mod, Item::Lang, Item::Quick, Item::Key]);
     list
 }
 
@@ -175,7 +226,7 @@ fn layout() -> (Vec<(Item, RECT)>, Vec<RECT>, i32) {
         rows.extend(under(lead).into_iter().map(|it| (it, ROW_H)));
         card(rows, &mut y);
     }
-    card(vec![(Item::Places, ROW_H), (Item::Mod, ROW_H), (Item::MenuKey, ROW_H)], &mut y);
+    card(vec![(Item::Places, ROW_H), (Item::Mod, ROW_H), (Item::Lang, ROW_H), (Item::Quick, ROW_H), (Item::Key, ROW_H)], &mut y);
     (places, cards, y + FOOT_H)
 }
 
@@ -197,7 +248,7 @@ fn short_name(lead: usize) -> String {
 /// The name a card shows: the character's, or "Herself" / "Himself".
 fn plays_text(lead: usize) -> &'static str {
     let c = settings::character(lead);
-    if c.key == 0 { ["Herself", "Himself"][lead] } else { c.name }
+    if c.key == 0 { [tr("Herself", "本人"), tr("Himself", "本人")][lead] } else { c.name }
 }
 
 /// What is to be said of the character a lead plays as, if anything: that it cannot be worn, or
@@ -207,9 +258,9 @@ fn plays_note(lead: usize) -> &'static str {
         return "";
     }
     match crate::wears::status(lead) {
-        crate::wears::NO_LOOKS => "Can't be worn: has no outfits",
-        crate::wears::NOT_FOUND => "Not in this game",
-        _ if settings::other_kind(lead, settings::character_index(lead)) => "Experimental",
+        crate::wears::NO_LOOKS => tr("Can't be worn: has no outfits", "無法穿著：沒有服裝"),
+        crate::wears::NOT_FOUND => tr("Not in this game", "遊戲中沒有此角色"),
+        _ if settings::other_kind(lead, settings::character_index(lead)) => tr("Experimental", "實驗性"),
         _ => "",
     }
 }
@@ -225,76 +276,90 @@ fn outfits(lead: usize) -> usize {
 
 /// An item's name and what it is set to.
 fn item_text(item: Item) -> (&'static str, String) {
-    let on_off = |on: bool| if on { "On".to_string() } else { "Off".to_string() };
+    let on_off = |on: bool| if on { tr("On", "開").to_string() } else { tr("Off", "關").to_string() };
     match item {
-        Item::Plays(lead) => (["Lucia plays as", "Jason plays as"][lead], plays_text(lead).to_string()),
+        Item::Plays(lead) => ([tr("Lucia plays as", "Lucia 扮演"), tr("Jason plays as", "Jason 扮演")][lead], plays_text(lead).to_string()),
         Item::Outfit(lead) => {
             let (n, own) = (outfits(lead), crate::wears::looks(lead));
             let look = if n == 0 { settings::look(lead) } else { settings::look(lead).min(n - 1) };
-            ("Outfit", if n == 0 { look.to_string() } else if look >= own { "Base skin".into() } else { format!("{look} of {}", n - 1) })
+            (tr("Outfit", "服裝"), if n == 0 { look.to_string() } else if look >= own { tr("Base skin", "基礎皮膚").into() } else if settings::zh() { format!("{look} / {}", n - 1) } else { format!("{look} of {}", n - 1) })
         }
-        Item::Wardrobe(lead) => ("Wardrobe", on_off(settings::wardrobe(lead) != Wardrobe::Off)),
-        Item::Body(lead) => ("Body", if settings::body_theirs(lead) { "Theirs".into() } else { format!("{}'s own", lead_name(lead)) }),
+        Item::Wardrobe(lead) => (tr("Wardrobe", "遊戲衣櫥"), on_off(settings::wardrobe(lead) != Wardrobe::Off)),
+        Item::Body(lead) => (tr("Body", "身體"), if settings::body_lucia(lead) { tr("Lucia's", "Lucia 的").into() } else if settings::body_theirs(lead) { tr("Theirs", "角色的").into() } else if settings::zh() { format!("{} 自己的", lead_name(lead)) } else { format!("{}'s own", lead_name(lead)) }),
         Item::Moves(lead) => (
-            "Moves",
+            tr("Moves", "動作"),
             match settings::moves(lead) {
-                1 => format!("{}'s", lead_name(1 - lead)),
-                2 => "Theirs".into(),
-                _ => format!("{}'s", lead_name(lead)),
+                1 => if settings::zh() { format!("{} 的", lead_name(1 - lead)) } else { format!("{}'s", lead_name(1 - lead)) },
+                2 => tr("Theirs", "角色的").into(),
+                _ => if settings::zh() { format!("{} 的", lead_name(lead)) } else { format!("{}'s", lead_name(lead)) },
             },
         ),
-        Item::Places => ("Swap places", on_off(settings::swap_places())),
-        Item::Mod => ("Mod", on_off(!settings::restore())),
-        Item::MenuKey => ("Menu key", if CAPTURE.load(Relaxed) { "Press a key...".into() } else { settings::menu_key_name() }),
+        Item::Places => (tr("Swap places", "交換位置"), on_off(settings::swap_places())),
+        Item::Mod => (tr("Mod", "模組"), on_off(!settings::restore())),
+        Item::Lang => (tr("Language", "語言"), if settings::zh() { "繁體中文".into() } else { "English".into() }),
+        Item::Quick => (tr("Quick cycle", "快速輪換"), on_off(settings::quick_all())),
+        Item::Key => (tr("Menu key", "選單按鍵"), settings::menu_key_name().into()),
     }
 }
 
 /// The one line under the cards: what the item chosen is, or does as it is set now.
 fn item_help(item: Item) -> String {
+    let zh = settings::zh();
     match item {
-        Item::Plays(lead) => format!("Who {} looks like, everywhere in the game", lead_name(lead)),
-        Item::Outfit(lead) => match outfits(lead) {
-            0 => format!("One of {}'s own outfits", short_name(lead)),
-            n => format!("One of {}'s own {n} outfits", short_name(lead)),
+        Item::Plays(lead) => {
+            if zh { format!("{} 在整個遊戲中的外觀", lead_name(lead)) } else { format!("Who {} looks like, everywhere in the game", lead_name(lead)) }
+        }
+        Item::Outfit(lead) => match (outfits(lead), zh) {
+            (0, true) => format!("{} 自己的服裝", short_name(lead)),
+            (0, false) => format!("One of {}'s own outfits", short_name(lead)),
+            (n, true) => format!("{} 自己的 {n} 套服裝之一", short_name(lead)),
+            (n, false) => format!("One of {}'s own {n} outfits", short_name(lead)),
         },
         Item::Wardrobe(lead) => {
             if settings::wardrobe(lead) == Wardrobe::Off {
-                format!("{} stays in the outfit above", short_name(lead))
+                if zh { format!("{} 維持上面選的服裝", short_name(lead)) } else { format!("{} stays in the outfit above", short_name(lead)) }
+            } else if zh {
+                format!("遊戲衣櫥和商店的衣服會穿在 {} 身上", short_name(lead))
             } else {
                 format!("Clothes from the game's wardrobe and shops go on {}", short_name(lead))
             }
         }
         Item::Body(lead) => {
-            if settings::body_theirs(lead) {
-                format!("{}'s own body, as {}; load a save to switch body", short_name(lead), lead_name(lead))
+            if settings::body_lucia(lead) {
+                if zh { "實驗性：Lucia 的身體＋所選角色的服裝；換角色實時；Lucia 女聲".into() } else { "Experimental: Lucia's body in the character's look; swaps live; Lucia's voice".into() }
+            } else if settings::body_theirs(lead) {
+                if zh { format!("{} 自己的身體，以 {} 的身分；讀檔後切換身體", short_name(lead), lead_name(lead)) } else { format!("{}'s own body, as {}; load a save to switch body", short_name(lead), lead_name(lead)) }
+            } else if zh {
+                format!("{} 的外觀套在 {} 自己的骨架上", short_name(lead), lead_name(lead))
             } else {
                 format!("{}'s look on {}'s own skeleton", short_name(lead), lead_name(lead))
             }
         }
         Item::Moves(lead) => match settings::moves(lead) {
-            1 => format!("Fights like {}; after a load", lead_name(1 - lead)),
-            2 => format!("Fights as {} does in the game; after a load", short_name(lead)),
-            _ => format!("Fights like {}; after a load", lead_name(lead)),
+            1 => if zh { format!("戰鬥動作像 {}；即時生效", lead_name(1 - lead)) } else { format!("Fights like {}; live", lead_name(1 - lead)) },
+            2 => if zh { format!("戰鬥動作像遊戲中的 {}；即時生效", short_name(lead)) } else { format!("Fights as {} does in the game; live", short_name(lead)) },
+            _ => if zh { format!("戰鬥動作像 {}；即時生效", lead_name(lead)) } else { format!("Fights like {}; live", lead_name(lead)) },
         },
         Item::Places => {
             if settings::swap_places() {
-                "The game's own one appears as Lucia or Jason, so nobody is doubled".into()
+                tr("The game's own one appears as Lucia or Jason, so nobody is doubled", "遊戲中的原角色會改以 Lucia 或 Jason 現身，不會出現分身").into()
             } else {
-                "The game's own one stays as they are".into()
+                tr("The game's own one stays as they are", "遊戲中的原角色維持原樣").into()
             }
         }
-        Item::Mod => if settings::restore() { "Lucia and Jason are as the game has them" } else { "On" }.into(),
-        Item::MenuKey => {
-            if CAPTURE.load(Relaxed) {
-                if PAD.load(Relaxed) {
-                    "Press the new key on the keyboard (B: keep the old one)".into()
-                } else {
-                    "Press the new key for this menu (Escape: keep the old one)".into()
-                }
+        Item::Mod => if settings::restore() { tr("Lucia and Jason are as the game has them", "Lucia 和 Jason 恢復遊戲預設外觀") } else { tr("On", "開") }.into(),
+        Item::Lang => tr("The menu's language: Traditional Chinese or English", "選單語言：繁體中文或英文").into(),
+        Item::Quick => {
+            if settings::quick_all() {
+                tr("Left/Right on \"plays as\" steps through every character, not only the main cast", "在「扮演」列用左右鍵快轉所有角色，不限主要角色").into()
             } else {
-                "The key that opens this menu; Enter to change it".into()
+                tr("Left/Right on \"plays as\" steps through the lead and the main cast only", "在「扮演」列用左右鍵只輪換本人和主要角色").into()
             }
         }
+        Item::Key => tr(
+            "The key that opens and closes this menu; the change is immediate",
+            "開啟和關閉本選單的按鍵；即時生效",
+        ).into(),
     }
 }
 
@@ -302,12 +367,14 @@ fn item_help(item: Item) -> String {
 fn change(item: Item, step: i32) {
     match item {
         Item::Plays(lead) => {
-            // The lead and the main cast only; from anyone else, to the lead.
-            let n = settings::quick(lead) as i32;
+            // The lead and the main cast only, or everyone when the quick-cycle switch is on;
+            // from anyone else (switch off), to the lead.
+            let n = if settings::quick_all() { settings::roster(lead).len() } else { settings::quick(lead) } as i32;
             let at = settings::character_index(lead) as i32;
             let to = if at >= n { 0 } else { (at + step).rem_euclid(n) };
             settings::set_character(lead, to as usize);
             crate::log(&format!("menu: {} plays as {}", lead_name(lead), settings::character(lead).name));
+            toast_change(lead, "changed", "已變更");
         }
         Item::Outfit(lead) => {
             // The character's own number of looks once it is known, else as far as is looked.
@@ -318,6 +385,7 @@ fn change(item: Item, step: i32) {
             let look = (settings::look(lead) as i32 + step).rem_euclid(n) as usize;
             settings::set_look(lead, look);
             crate::log(&format!("menu: {}'s look {look}", lead_name(lead)));
+            toast_change(lead, "changed", "已變更");
         }
         Item::Wardrobe(lead) => {
             // Lucia's ON is what was AUTO: the wardrobe's things go on, an outfit the game makes
@@ -328,12 +396,21 @@ fn change(item: Item, step: i32) {
             crate::log(&format!("menu: {}'s wardrobe {}", lead_name(lead), if w == Wardrobe::Off { "OFF" } else { "ON" }));
         }
         Item::Body(lead) => {
-            settings::set_body(lead, !settings::body_theirs(lead));
-            crate::log(&format!("menu: {}'s body: {}", lead_name(lead), if settings::body_theirs(lead) { "the character's (experimental)" } else { "their own" }));
+            // Jason also has the experimental Lucia body; Lucia only own/theirs.
+            let modes = if lead == 1 { 3 } else { 2 };
+            let mode = (i32::from(settings::body_mode(lead)) + step).rem_euclid(modes) as u8;
+            settings::set_body(lead, mode);
+            crate::log(&format!("menu: {}'s body: {}", lead_name(lead), ["their own", "the character's", "Lucia's (experimental)"][mode as usize]));
+            match mode {
+                1 => toast_change(lead, "after a load", "讀檔後生效"),
+                2 => toast_change(lead, "experimental; swaps live", "實驗性；換角色實時"),
+                _ => toast_change(lead, "changed", "已變更"),
+            }
         }
         Item::Moves(lead) => {
             settings::set_moves(lead, (i32::from(settings::moves(lead)) + step).rem_euclid(3) as u8);
             crate::log(&format!("menu: {}'s moves: {}", lead_name(lead), ["their own", "the other lead's", "the character's"][settings::moves(lead) as usize]));
+            toast_change(lead, "changed", "已變更");
         }
         Item::Places => {
             settings::set_swap_places(!settings::swap_places());
@@ -343,27 +420,40 @@ fn change(item: Item, step: i32) {
             settings::set_restore(!settings::restore());
             crate::log(&format!("menu: mod {}", if settings::restore() { "OFF" } else { "ON" }));
         }
-        Item::MenuKey => {
-            CAPTURE.store(true, Relaxed);
-            crate::log("menu: waiting for a new menu key");
+        Item::Lang => {
+            settings::set_lang(!settings::zh());
+            crate::log(&format!("menu: language {}", if settings::zh() { "zh-TW" } else { "en" }));
+        }
+        Item::Quick => {
+            settings::set_quick_all(!settings::quick_all());
+            crate::log(&format!("menu: quick cycle {}", if settings::quick_all() { "ON" } else { "OFF" }));
+        }
+        Item::Key => {
+            let at = settings::MENU_KEYS.iter().position(|(k, _)| *k == settings::menu_key()).unwrap_or(3) as i32;
+            let to = (at + step).rem_euclid(settings::MENU_KEYS.len() as i32) as usize;
+            settings::set_menu_key(settings::MENU_KEYS[to].0);
+            crate::log(&format!("menu: menu key {}", settings::menu_key_name()));
+            toast(if settings::zh() { format!("選單按鍵：{}", settings::menu_key_name()) } else { format!("Menu key: {}", settings::menu_key_name()) });
         }
     }
 }
 
-/// A line of the picker: the name of a group, or a character (its place in the lead's list).
+/// A line of the picker: the name of a group, a character (its place in the lead's list), or a
+/// favorite (its place and the outfit kept with it).
 #[derive(Clone, Copy, PartialEq)]
 enum Line {
     Head(&'static str),
     Entry(usize),
+    Fav(usize, usize),
 }
 
 fn group_name(lead: usize, group: Group) -> &'static str {
     match group {
         Group::Own => "",
-        Group::Main => "Main cast",
-        Group::Same => ["Women", "Men"][lead],
-        Group::Unknown => "Others",
-        Group::Other => ["Men, experimental on Lucia", "Women, experimental on Jason"][lead],
+        Group::Main => tr("Main cast", "主要角色"),
+        Group::Same => [tr("Women", "女性"), tr("Men", "男性")][lead],
+        Group::Unknown => tr("Others", "其他"),
+        Group::Other => [tr("Men, experimental on Lucia", "男性（Lucia 用，實驗性）"), tr("Women, experimental on Jason", "女性（Jason 用，實驗性）")][lead],
     }
 }
 
@@ -391,13 +481,21 @@ fn lines(lead: usize, typed: &str) -> Vec<Line> {
     };
     if q.is_empty() {
         out.push(Line::Entry(0));
-        let recent: Vec<usize> = settings::recent(lead);
-        if !recent.is_empty() {
-            out.push(Line::Head("Recent"));
-            out.extend(recent.into_iter().map(Line::Entry));
-        }
     } else if found.contains(&0) {
         out.push(Line::Entry(0));
+    }
+    // The favorites, with the outfit kept with each, before the recent and the groups.
+    let favs: Vec<(usize, usize)> = settings::favorites(lead).into_iter().filter(|(i, _)| found.contains(i)).collect();
+    if !favs.is_empty() {
+        out.push(Line::Head(tr("Favorites", "我的最愛")));
+        out.extend(favs.into_iter().map(|(i, look)| Line::Fav(i, look)));
+    }
+    if q.is_empty() {
+        let recent: Vec<usize> = settings::recent(lead);
+        if !recent.is_empty() {
+            out.push(Line::Head(tr("Recent", "最近使用")));
+            out.extend(recent.into_iter().map(Line::Entry));
+        }
     }
     for group in [Group::Main, Group::Same, Group::Unknown, Group::Other] {
         let of: Vec<usize> = found.iter().copied().filter(|&i| settings::group(lead, i) == group).collect();
@@ -411,7 +509,7 @@ fn lines(lead: usize, typed: &str) -> Vec<Line> {
 
 /// The lines that are characters: (the line's number, the character's place in the list).
 fn entries(lines: &[Line]) -> Vec<(usize, usize)> {
-    lines.iter().enumerate().filter_map(|(n, l)| if let Line::Entry(i) = l { Some((n, *i)) } else { None }).collect()
+    lines.iter().enumerate().filter_map(|(n, l)| match l { Line::Entry(i) | Line::Fav(i, _) => Some((n, *i)), Line::Head(_) => None }).collect()
 }
 
 fn query() -> String {
@@ -428,7 +526,22 @@ fn open_picker(lead: usize) {
     let at = entries(&all).iter().position(|e| e.1 == now).unwrap_or(0);
     PICK_AT.store(at, Relaxed);
     WHEEL.store(0, Relaxed);
+    SEARCH_ON.store(false, Relaxed);
     PICK.store(lead + 1, Relaxed);
+}
+
+/// Opens the outfit picker for a lead, at the look they wear now; the jump digits start empty.
+fn open_outfit_picker(lead: usize) {
+    if let Ok(mut j) = JUMP.lock() {
+        j.clear();
+    }
+    OPICK_AT.store(settings::look(lead), Relaxed);
+    WHEEL.store(0, Relaxed);
+    OPICK.store(lead + 1, Relaxed);
+}
+
+fn jump() -> String {
+    JUMP.lock().map(|j| j.clone()).unwrap_or_default()
 }
 
 /// Where text sits in the width given to it.
@@ -581,15 +694,19 @@ unsafe fn paint(hwnd: HWND) {
         // the size of the letters in pixels.
         unsafe { CreateFontW(-size, 0, 0, 0, weight, 0, 0, 0, 0, 0, 0, 5, 0, face.as_ptr()) }
     };
+    // Traditional Chinese needs a face with CJK glyphs: Microsoft JhengHei UI, on every Windows
+    // since 7. English keeps Segoe UI and Bahnschrift.
+    let zh = settings::zh();
+    let face = if zh { "Microsoft JhengHei UI" } else { "Segoe UI" };
     let d = Draw {
         dc,
-        name: font("Bahnschrift SemiCondensed", 28, 600),
-        normal: font("Segoe UI", 14, 400),
-        note: font("Segoe UI", 13, 400),
-        small: font("Segoe UI", 12, 400),
-        key: font("Segoe UI", 11, 400),
+        name: font(if zh { face } else { "Bahnschrift SemiCondensed" }, 28, 600),
+        normal: font(face, 14, 400),
+        note: font(face, 13, 400),
+        small: font(face, 12, 400),
+        key: font(face, 11, 400),
     };
-    let title = font("Segoe UI", 14, 600);
+    let title = font(face, 14, 600);
     unsafe { SetBkMode(dc, TRANSPARENT as i32) };
     let pad = PAD.load(Relaxed);
     let h = height();
@@ -599,25 +716,88 @@ unsafe fn paint(hwnd: HWND) {
     let head = RECT { left: EDGE, top: 0, right: WIDTH - EDGE, bottom: HEAD_H };
 
     let pick = PICK.load(Relaxed);
-    if pick != 0 {
-        let lead = pick - 1;
-        let (roster, typed) = (settings::roster(lead), query());
-        let all = lines(lead, &typed);
-        let list = entries(&all);
-        let at = PICK_AT.load(Relaxed).min(list.len().saturating_sub(1));
-        d.text(head, At::Left, ["Lucia plays as", "Jason plays as"][lead], TEXT, title);
-        d.hint_right(WIDTH - EDGE, 14, &[if pad { "B" } else { "Esc" }], "Back");
-        // The search: what is typed and the accent's caret, or the one word that says what it is.
+    let opick = OPICK.load(Relaxed);
+    if opick != 0 {
+        // The outfit picker: every look of the lead's character, numbered; digits quick-jump.
+        let lead = opick - 1;
+        let n = outfits(lead);
+        let typed = jump();
+        d.text(head, At::Left, &format!("{} {}", lead_name(lead), tr("outfits", "服裝")), TEXT, title);
+        d.hint_right(WIDTH - EDGE, 14, &[if pad { "B" } else { "Esc" }], tr("Back", "返回"));
         let search = RECT { left: 12, top: HEAD_H + 12, right: WIDTH - 12, bottom: HEAD_H + 48 };
         d.round(search, 8, RAISED, Some(HAIR));
         let inner = RECT { left: search.left + 12, top: search.top, right: search.right - 12, bottom: search.bottom };
         let caret = inner.left + if typed.is_empty() { 0 } else { d.text(inner, At::Left, &typed, TEXT, d.normal) + 1 };
         d.fill(RECT { left: caret, top: search.top + 10, right: caret + 1, bottom: search.bottom - 10 }, ACCENT);
         if typed.is_empty() {
-            d.text(RECT { left: caret + 4, ..inner }, At::Left, "Search", MUTED, d.normal);
+            d.text(RECT { left: caret + 4, ..inner }, At::Left, tr("Type a number to jump", "輸入數字快跳"), MUTED, d.normal);
+        }
+        d.text(inner, At::Right, &n.to_string(), MUTED, d.small);
+        let at = OPICK_AT.load(Relaxed).min(n.saturating_sub(1));
+        let first = at.saturating_sub(PICK_ROWS / 2).min(n.saturating_sub(PICK_ROWS));
+        let own = crate::wears::looks(lead);
+        for (row, i) in (first..n).take(PICK_ROWS).enumerate() {
+            let y = PICK_TOP + row as i32 * ROW_H;
+            let r = RECT { left: 12, top: y, right: WIDTH - 20, bottom: y + ROW_H };
+            let inner = RECT { left: r.left + 12, top: r.top, right: r.right - 12, bottom: r.bottom };
+            let is_here = i == at && n > 0;
+            if is_here {
+                d.chosen(r);
+            }
+            d.text(RECT { left: inner.left, top: inner.top, right: inner.left + 24, bottom: inner.bottom }, At::Right, &i.to_string(), MUTED, d.small);
+            let label = if i == 0 { tr("Default look", "預設服裝") } else if own > 0 && i >= own { tr("Base skin", "基礎皮膚") } else { "" };
+            d.text(RECT { left: inner.left + 32, ..inner }, At::Left, label, if is_here { TEXT } else { SECOND }, d.normal);
+            let meta = if i == settings::look(lead) { tr("Wearing now", "目前穿著") } else { "" };
+            d.text(inner, At::Right, meta, MUTED, d.small);
+        }
+        if n == 0 {
+            d.text(RECT { left: 24, top: PICK_TOP, right: WIDTH, bottom: PICK_TOP + ROW_H }, At::Left, tr("Not read yet", "尚未讀到服裝"), SECOND, d.normal);
+        }
+        if n > PICK_ROWS {
+            let (top, bottom) = (PICK_TOP + 4, PICK_TOP + PICK_ROWS as i32 * ROW_H - 4);
+            d.round(RECT { left: WIDTH - 12, top, right: WIDTH - 8, bottom }, 2, CARD, None);
+            let span = bottom - top;
+            let size = (span * PICK_ROWS as i32 / n as i32).max(16);
+            let offset = (span - size) * first as i32 / (n - PICK_ROWS) as i32;
+            d.round(RECT { left: WIDTH - 12, top: top + offset, right: WIDTH - 8, bottom: top + offset + size }, 2, RAISED, None);
+        }
+        let y = PICK_HEIGHT - 36;
+        if let Some(s) = toast_now() {
+            d.text(RECT { left: EDGE, top: y, right: WIDTH - EDGE, bottom: y + 20 }, At::Left, &s, ACCENT, d.note);
+        } else {
+            let mut x = EDGE;
+            if pad {
+                x = d.hint(x, y, &["D-pad"], tr("Move", "移動"));
+                d.hint(x, y, &["A"], tr("Choose", "選擇"));
+            } else {
+                x = d.hint(x, y, &["0\u{2013}9"], tr("Jump", "快跳"));
+                x = d.hint(x, y, &["\u{2191}", "\u{2193}"], tr("Move", "移動"));
+                d.hint(x, y, &["Enter"], tr("Choose", "選擇"));
+            }
+        }
+    } else if pick != 0 {
+        let lead = pick - 1;
+        let (roster, typed) = (settings::roster(lead), query());
+        let all = lines(lead, &typed);
+        let list = entries(&all);
+        let at = PICK_AT.load(Relaxed).min(list.len().saturating_sub(1));
+        d.text(head, At::Left, [tr("Lucia plays as", "Lucia 扮演"), tr("Jason plays as", "Jason 扮演")][lead], TEXT, title);
+        d.hint_right(WIDTH - EDGE, 14, &[if pad { "B" } else { "Esc" }], tr("Back", "返回"));
+        // The search: what is typed and the accent's caret, or the one word that says what it is.
+        let search = RECT { left: 12, top: HEAD_H + 12, right: WIDTH - 12, bottom: HEAD_H + 48 };
+        d.round(search, 8, RAISED, Some(HAIR));
+        let inner = RECT { left: search.left + 12, top: search.top, right: search.right - 12, bottom: search.bottom };
+        let searching = SEARCH_ON.load(Relaxed);
+        let caret = inner.left + if typed.is_empty() { 0 } else { d.text(inner, At::Left, &typed, TEXT, d.normal) + 1 };
+        if searching {
+            d.fill(RECT { left: caret, top: search.top + 10, right: caret + 1, bottom: search.bottom - 10 }, ACCENT);
+        }
+        if typed.is_empty() {
+            let ph = if searching { tr("Type a name…", "搜尋中（輸入英文名字）") } else { tr("Press Tab to search", "按 Tab 輸入搜尋") };
+            d.text(RECT { left: caret + 4, ..inner }, At::Left, ph, MUTED, d.normal);
         }
         let total = roster.len() - 1;
-        let count = if typed.is_empty() { total.to_string() } else { format!("{} of {total}", list.len()) };
+        let count = if typed.is_empty() { total.to_string() } else if zh { format!("{}/{total}", list.len()) } else { format!("{} of {total}", list.len()) };
         d.text(inner, At::Right, &count, MUTED, d.small);
         let here = list.get(at).map_or(0, |e| e.0);
         let first = here.saturating_sub(PICK_ROWS / 2).min(all.len().saturating_sub(PICK_ROWS));
@@ -635,21 +815,34 @@ unsafe fn paint(hwnd: HWND) {
                     if is_here {
                         d.chosen(r);
                     }
-                    let name = if *i == 0 { ["Herself", "Himself"][lead] } else { roster[*i].name };
-                    d.text(inner, At::Left, name, if is_here { TEXT } else { SECOND }, d.normal);
+                    let ord = list.iter().position(|&(ln, _)| ln == n).map_or(0, |p| p + 1);
+                    d.text(RECT { left: inner.left, top: inner.top, right: inner.left + 24, bottom: inner.bottom }, At::Right, &ord.to_string(), MUTED, d.small);
+                    let name = if *i == 0 { [tr("Herself", "本人"), tr("Himself", "本人")][lead] } else { roster[*i].name };
+                    d.text(RECT { left: inner.left + 32, ..inner }, At::Left, name, if is_here { TEXT } else { SECOND }, d.normal);
                     let meta = if *i == settings::character_index(lead) {
-                        "Playing now"
+                        tr("Playing now", "目前扮演")
                     } else if settings::other_kind(lead, *i) && settings::group(lead, *i) != Group::Other {
-                        "Experimental"
+                        tr("Experimental", "實驗性")
                     } else {
                         ""
                     };
                     d.text(inner, At::Right, meta, MUTED, d.small);
                 }
+                Line::Fav(i, look) => {
+                    let is_here = n == here && !list.is_empty();
+                    if is_here {
+                        d.chosen(r);
+                    }
+                    let ord = list.iter().position(|&(ln, _)| ln == n).map_or(0, |p| p + 1);
+                    d.text(RECT { left: inner.left, top: inner.top, right: inner.left + 24, bottom: inner.bottom }, At::Right, &ord.to_string(), MUTED, d.small);
+                    d.text(RECT { left: inner.left + 32, ..inner }, At::Left, roster[*i].name, if is_here { TEXT } else { SECOND }, d.normal);
+                    let meta = if zh { format!("服裝 {look}") } else { format!("Outfit {look}") };
+                    d.text(inner, At::Right, &meta, MUTED, d.small);
+                }
             }
         }
         if list.is_empty() {
-            d.text(RECT { left: 24, top: PICK_TOP, right: WIDTH, bottom: PICK_TOP + ROW_H }, At::Left, "Nobody by that name", SECOND, d.normal);
+            d.text(RECT { left: 24, top: PICK_TOP, right: WIDTH, bottom: PICK_TOP + ROW_H }, At::Left, tr("Nobody by that name", "找不到符合的名字"), SECOND, d.normal);
         }
         // Where in the list this is: a thin track with the part shown marked on it.
         if all.len() > PICK_ROWS {
@@ -661,23 +854,35 @@ unsafe fn paint(hwnd: HWND) {
             d.round(RECT { left: WIDTH - 12, top: top + offset, right: WIDTH - 8, bottom: top + offset + size }, 2, RAISED, None);
         }
         let y = PICK_HEIGHT - 36;
-        let mut x = EDGE;
-        if pad {
-            x = d.hint(x, y, &["D-pad"], "Move");
-            x = d.hint(x, y, &["X", "Y"], "Group");
-            d.hint(x, y, &["A"], "Choose");
+        if let Some(s) = toast_now() {
+            d.text(RECT { left: EDGE, top: y, right: WIDTH - EDGE, bottom: y + 20 }, At::Left, &s, ACCENT, d.note);
         } else {
-            x = d.hint(x, y, &["A\u{2013}Z"], "Search");
-            x = d.hint(x, y, &["\u{2191}", "\u{2193}"], "Move");
-            d.hint(x, y, &["Enter"], "Choose");
+            let mut x = EDGE;
+            if pad {
+                x = d.hint(x, y, &["D-pad"], tr("Move", "移動"));
+                x = d.hint(x, y, &["X", "Y"], tr("Group", "分組"));
+                d.hint(x, y, &["A"], tr("Choose", "選擇"));
+            } else {
+                if searching {
+                    x = d.hint(x, y, &["A\u{2013}Z"], tr("Typing", "輸入中"));
+                    x = d.hint(x, y, &["Tab"], tr("Done", "完成"));
+                } else {
+                    x = d.hint(x, y, &["Tab"], tr("Search", "搜尋"));
+                }
+                x = d.hint(x, y, &["\u{2191}", "\u{2193}"], tr("Move", "移動"));
+                x = d.hint(x, y, &["Enter"], tr("Choose", "選擇"));
+                if !searching && list.get(at).is_some_and(|&(n, _)| matches!(all[n], Line::Fav(..))) {
+                    d.hint(x, y, &["D"], tr("Remove", "刪除最愛"));
+                }
+            }
         }
     } else {
         let (places, cards, _) = layout();
-        d.text(head, At::Left, "Protagonist Swap", TEXT, title);
+        d.text(head, At::Left, tr("Protagonist Swap", "主角替換"), TEXT, title);
         if pad {
-            d.hint_right(WIDTH - EDGE, 14, &["RB", "\u{2192}"], "Close");
+            d.hint_right(WIDTH - EDGE, 14, &["RB", "\u{2192}"], tr("Close", "關閉"));
         } else {
-            d.hint_right(WIDTH - EDGE, 14, &[settings::menu_key_name().as_str()], "Close");
+            d.hint_right(WIDTH - EDGE, 14, &[settings::menu_key_name()], tr("Close", "關閉"));
         }
         for card in &cards {
             d.round(*card, 8, CARD, None);
@@ -701,29 +906,46 @@ unsafe fn paint(hwnd: HWND) {
                     if !note.is_empty() {
                         d.text(side, At::Right, note, CAUTION, d.small);
                     } else if here {
-                        d.hint_right(side.right, side.top, &[if pad { "A" } else { "Enter" }], "All characters");
+                        d.hint_right(side.right, side.top, &[if pad { "A" } else { "Enter" }], tr("All characters", "所有角色"));
                     }
                 }
                 _ => d.row(*r, name, &value, here),
             }
         }
         let top = places.last().map_or(HEAD_H, |p| p.1.bottom) + 4 + 8;
-        d.text(RECT { left: EDGE, top, right: WIDTH - EDGE, bottom: top + 20 }, At::Left, &item_help(places[at].0), SECOND, d.note);
+        let (help, help_color) = match toast_now() {
+            Some(s) => (s, ACCENT),
+            None => (item_help(places[at].0), SECOND),
+        };
+        d.text(RECT { left: EDGE, top, right: WIDTH - EDGE, bottom: top + 20 }, At::Left, &help, help_color, d.note);
         let y = top + 32;
         let mut x = EDGE;
-        x = d.hint(x, y, &if pad { vec!["D-pad"] } else { vec!["\u{2191}", "\u{2193}"] }, "Move");
+        x = d.hint(x, y, &if pad { vec!["D-pad"] } else { vec!["\u{2191}", "\u{2193}"] }, tr("Move", "移動"));
+        let cycle = if settings::quick_all() { tr("All characters", "所有角色") } else { tr("Main cast", "主要角色") };
         match places[at].0 {
             Item::Plays(_) if pad => {
-                d.hint(x, y, &["\u{2190}", "\u{2192}"], "Main cast");
+                x = d.hint(x, y, &["\u{2190}", "\u{2192}"], cycle);
             }
             Item::Plays(_) => {
-                x = d.hint(x, y, &["\u{2190}", "\u{2192}"], "Main cast");
-                d.hint(x, y, &["Enter"], "All characters");
+                x = d.hint(x, y, &["\u{2190}", "\u{2192}"], cycle);
+                x = d.hint(x, y, &["Enter"], if settings::quick_all() { tr("Search", "搜尋") } else { tr("All characters", "所有角色") });
+            }
+            Item::Outfit(_) if !pad => {
+                x = d.hint(x, y, &["\u{2190}", "\u{2192}"], tr("Change", "變更"));
+                x = d.hint(x, y, &["Enter"], tr("Outfit list", "服裝列表"));
             }
             _ => {
-                d.hint(x, y, &["\u{2190}", "\u{2192}"], "Change");
+                x = d.hint(x, y, &["\u{2190}", "\u{2192}"], tr("Change", "變更"));
             }
         }
+        let fav_lead = match places[at].0 {
+            Item::Plays(l) | Item::Outfit(l) | Item::Wardrobe(l) | Item::Body(l) | Item::Moves(l) => Some(l),
+            _ => None,
+        };
+        if !pad && fav_lead.is_some_and(|l| settings::character(l).key != 0) {
+            d.hint(x, y, &["F"], tr("Favorite", "我的最愛"));
+        }
+        d.text(RECT { left: WIDTH - EDGE - 220, top: y, right: WIDTH - EDGE, bottom: y + 20 }, At::Right, CREDIT, SECOND, d.small);
     }
     unsafe {
         for f in [d.name, d.normal, d.note, d.small, d.key, title] {
@@ -829,22 +1051,21 @@ pub fn run() {
     unsafe { SetLayeredWindowAttributes(hwnd, 0, 242, LWA_ALPHA) };
     crate::log(&format!("menu ready: {} (or RB + D-pad Right on an Xbox pad) opens it", settings::menu_key_name()));
 
-    let mut keys_before = [false; 6];
-    // The "Menu key" row's wait (alpha 2.2): which keys were down last frame, and whether the
-    // first frame of the wait has passed.
-    let mut cap_before = [false; 256];
-    let mut cap_armed = false;
-    // Research (test 7): F6 starts a search of the game's memory (`wears::research_scan`).
-    let mut f6_before = false;
+    let mut keys_before = [false; 8];
     // The picker's other keys: Escape, Backspace, Page Up, Page Down, Space, then A to Z and 0 to 9.
     let mut more: Vec<u16> = vec![VK_ESCAPE, VK_BACK, VK_PRIOR, VK_NEXT, VK_SPACE];
     more.extend(0x41u16..=0x5A);
     more.extend(0x30u16..=0x39);
     let mut more_before = vec![false; more.len()];
+    // D among the picker's letters: on a favorite it removes it instead of typing.
+    let d_at = more.iter().position(|&v| v == 0x44).unwrap();
+    // The digits among the picker's keys: for the outfit picker's quick-jump.
+    let d0 = more.iter().position(|&v| v == 0x30).unwrap();
     // How long Up or Down (key or D-pad) has been held, in frames: a held one moves on.
     let mut held: [u32; 2] = [0, 0];
     let mut pad_before: u16 = 0;
     let mut shown = false;
+    let mut had_toast = false;
     let mut frame = 0u64;
     let mut wheel_hook: *mut core::ffi::c_void = std::ptr::null_mut();
     // The height the window's round corners were last cut for.
@@ -859,9 +1080,9 @@ pub fn run() {
             }
         }
         let front = foreground_is_ours();
-        // The keyboard: edges of F5, the arrows and Enter (our own reads, not the hidden ones).
-        let vks = [settings::menu_key(), VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN];
-        let mut pressed = [false; 6];
+        // The keyboard: edges of the menu key, the arrows and Enter (our own reads, not the hidden ones).
+        let vks = [settings::menu_key(), VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_F, VK_TAB];
+        let mut pressed = [false; 8];
         for (i, vk) in vks.iter().enumerate() {
             let down = unsafe { GetAsyncKeyState(i32::from(*vk)) } as u16 & 0x8000 != 0;
             pressed[i] = front && down && !keys_before[i];
@@ -895,77 +1116,144 @@ pub fn run() {
             held[i] = if front && up_down[i] { held[i] + 1 } else { 0 };
             again[i] = held[i] > 20 && held[i] % 3 == 0;
         }
-        let f6 = unsafe { GetAsyncKeyState(0x75) } as u16 & 0x8000 != 0;
-        if front && f6 && !f6_before {
-        }
-        f6_before = f6;
-        let pad_toggle = front && pad & XINPUT_GAMEPAD_RIGHT_SHOULDER != 0 && pad_new & XINPUT_GAMEPAD_DPAD_RIGHT != 0;
-        // A menu key the picker also uses (a letter, a digit, Space, Backspace, Page Up/Down) is
-        // the picker's while it is open: it types into the search, it does not close the menu.
-        let key_is_pickers = picking() && more.contains(&settings::menu_key());
-        let toggle = (pressed[0] && !key_is_pickers) || pad_toggle;
+        let toggle = pressed[0] || (front && pad & XINPUT_GAMEPAD_RIGHT_SHOULDER != 0 && pad_new & XINPUT_GAMEPAD_DPAD_RIGHT != 0);
         let mut dirty = false;
+        // Redraw when the one change notice appears or its moment passes.
+        let t = toast_on();
+        if t != had_toast {
+            dirty = true;
+            had_toast = t;
+        }
         // The hints name the keys of what was used last.
         let by_pad = front && pad_new != 0;
         let by_keys = pressed.iter().any(|p| *p) || more_pressed.iter().any(|p| *p);
         if (by_pad || by_keys) && PAD.swap(by_pad, Relaxed) != by_pad {
             dirty = true;
         }
-        if !capturing() {
-            cap_armed = false;
-        }
-        if capturing() {
-            // The "Menu key" row waits: the first key newly pressed becomes the menu key;
-            // Escape (or B, or RB + D-pad Right) keeps the old one. The first frame only notes what
-            // is held already. A key pressed with Alt, Ctrl or a Windows key held (Alt+Tab, Alt+F4)
-            // is a shortcut, not a choice.
-            let mut got = None;
-            let mut cancel = more_pressed[0] || pad_on(XINPUT_GAMEPAD_B) || pad_toggle;
-            let mods = [0x11, 0x12, 0x5B, 0x5C].iter().any(|vk| unsafe { GetAsyncKeyState(*vk) } as u16 & 0x8000 != 0);
-            for vk in 0x08u16..=0xFE {
-                let down = unsafe { GetAsyncKeyState(i32::from(vk)) } as u16 & 0x8000 != 0;
-                let edge = cap_armed && front && !mods && down && !cap_before[usize::from(vk)];
-                cap_before[usize::from(vk)] = down;
-                if edge {
-                    if vk == 0x1B {
-                        cancel = true;
-                    } else if got.is_none() && settings::key_allowed(vk) {
-                        got = Some(vk);
-                    }
-                }
-            }
-            cap_armed = true;
-            if let Some(k) = got {
-                settings::set_menu_key(k);
-                // The new key is held right now: not a press of the menu key.
-                keys_before[0] = true;
-                CAPTURE.store(false, Relaxed);
-                crate::log(&format!("menu: the menu key is now {}", settings::menu_key_name()));
-                dirty = true;
-            } else if cancel {
-                CAPTURE.store(false, Relaxed);
-                dirty = true;
-            }
-        } else if toggle {
+        if toggle {
             let open = !OPEN.load(Relaxed);
             OPEN.store(open, Relaxed);
             PICK.store(0, Relaxed);
+            OPICK.store(0, Relaxed);
             dirty = true;
+        } else if outfit_picking() {
+            // The outfit picker: arrows / wheel move, digits quick-jump to a look number,
+            // Enter or A takes it, Escape or B goes back.
+            let lead = OPICK.load(Relaxed) - 1;
+            let n = outfits(lead);
+            let last = n.saturating_sub(1);
+            let at = OPICK_AT.load(Relaxed).min(last);
+            let mut to = at as i64;
+            let mut moved = false;
+            if pressed[1] || pad_on(XINPUT_GAMEPAD_DPAD_UP) || again[0] {
+                to -= 1;
+                moved = true;
+            }
+            if pressed[2] || pad_on(XINPUT_GAMEPAD_DPAD_DOWN) || again[1] {
+                to += 1;
+                moved = true;
+            }
+            let page = PICK_ROWS as i64 - 2;
+            if pressed[3] || more_pressed[2] || pad_on(XINPUT_GAMEPAD_DPAD_LEFT) {
+                to -= page;
+                moved = true;
+            }
+            if pressed[4] || more_pressed[3] || pad_on(XINPUT_GAMEPAD_DPAD_RIGHT) {
+                to += page;
+                moved = true;
+            }
+            let turned = WHEEL.swap(0, Relaxed);
+            to -= i64::from(turned / 40);
+            WHEEL.fetch_add(turned % 40, Relaxed);
+            if turned != 0 {
+                moved = true;
+            }
+            // Digits accumulate into a number and jump to it (4 then 4 -> 44).
+            let mut buf = jump();
+            let before_buf = buf.clone();
+            for k in 0..10 {
+                if more_pressed[d0 + k] && buf.len() < 4 {
+                    buf.push((b'0' + k as u8) as char);
+                }
+            }
+            if more_pressed[1] {
+                buf.pop();
+            }
+            if buf != before_buf {
+                if let Ok(mut j) = JUMP.lock() {
+                    j.clone_from(&buf);
+                }
+                to = buf.parse::<usize>().unwrap_or(0).min(last) as i64;
+                dirty = true;
+            } else if moved {
+                if let Ok(mut j) = JUMP.lock() {
+                    j.clear();
+                }
+            }
+            let to = to.clamp(0, last as i64) as usize;
+            if to != at {
+                OPICK_AT.store(to, Relaxed);
+                dirty = true;
+            }
+            if pressed[5] || pad_on(XINPUT_GAMEPAD_A) {
+                if n > 0 {
+                    settings::set_look(lead, to);
+                    crate::log(&format!("menu: {}'s look {to} (picked from the outfit list)", lead_name(lead)));
+                    toast_change(lead, "changed", "已變更");
+                }
+                OPICK.store(0, Relaxed);
+                if let Ok(mut j) = JUMP.lock() {
+                    j.clear();
+                }
+                dirty = true;
+            } else if more_pressed[0] || pad_on(XINPUT_GAMEPAD_B) {
+                OPICK.store(0, Relaxed);
+                if let Ok(mut j) = JUMP.lock() {
+                    j.clear();
+                }
+                dirty = true;
+            }
         } else if picking() {
             // The picker: letters and digits go into the search, the arrows and the wheel move
             // among the characters it leaves, Enter or A takes one, Escape or B goes back.
             let lead = PICK.load(Relaxed) - 1;
             let mut typed = query();
             let before = typed.clone();
-            if more_pressed[1] {
-                typed.pop();
+            // Tab turns the search on and off; only while it is on do letters go into it.
+            if pressed[7] {
+                SEARCH_ON.store(!SEARCH_ON.load(Relaxed), Relaxed);
+                dirty = true;
             }
-            if more_pressed[4] && !typed.is_empty() && typed.len() < 24 {
-                typed.push(' ');
+            let searching = SEARCH_ON.load(Relaxed);
+            // D on the favorite the cursor is on removes it; while searching, D is a letter.
+            let mut delete_fav: Option<(usize, usize)> = None;
+            if !searching && more_pressed[d_at] {
+                let all0 = lines(lead, &typed);
+                let list0 = entries(&all0);
+                let at0 = PICK_AT.load(Relaxed).min(list0.len().saturating_sub(1));
+                if let Some(&(n, i)) = list0.get(at0) {
+                    if let Line::Fav(_, look) = all0[n] {
+                        delete_fav = Some((i, look));
+                    }
+                }
             }
-            for (i, vk) in more.iter().enumerate().skip(5) {
-                if more_pressed[i] && typed.len() < 24 {
-                    typed.push((*vk as u8 as char).to_ascii_lowercase());
+            if let Some((i, look)) = delete_fav {
+                settings::remove_favorite(lead, i);
+                let name = settings::roster(lead)[i].name;
+                toast(if settings::zh() { format!("{name}・服裝 {look} 已刪除最愛") } else { format!("{name} · outfit {look} removed from favorites") });
+                dirty = true;
+            }
+            if searching {
+                if more_pressed[1] {
+                    typed.pop();
+                }
+                if more_pressed[4] && !typed.is_empty() && typed.len() < 24 {
+                    typed.push(' ');
+                }
+                for (i, vk) in more.iter().enumerate().skip(5) {
+                    if more_pressed[i] && typed.len() < 24 {
+                        typed.push((*vk as u8 as char).to_ascii_lowercase());
+                    }
                 }
             }
             if typed != before {
@@ -1017,9 +1305,14 @@ pub fn run() {
                 dirty = true;
             }
             if pressed[5] || pad_on(XINPUT_GAMEPAD_A) {
-                if let Some(&(_, i)) = list.get(to) {
+                if let Some(&(line, i)) = list.get(to) {
                     settings::set_character(lead, i);
+                    // A favorite brings back the outfit kept with it.
+                    if let Line::Fav(_, look) = all[line] {
+                        settings::set_look(lead, look);
+                    }
                     crate::log(&format!("menu: {} plays as {} (picked from the list)", lead_name(lead), settings::character(lead).name));
+                    toast_change(lead, "changed", "已變更");
                 }
                 PICK.store(0, Relaxed);
                 dirty = true;
@@ -1051,9 +1344,25 @@ pub fn run() {
                 // On "plays as": the picker. On anything else: the same as Right.
                 match item {
                     Item::Plays(lead) => open_picker(lead),
+                    Item::Outfit(lead) => open_outfit_picker(lead),
                     _ => change(item, 1),
                 }
                 dirty = true;
+            }
+            // F: the lead of the row chosen keeps its current character and outfit as a favorite.
+            if pressed[6] {
+                let lead = match item {
+                    Item::Plays(l) | Item::Outfit(l) | Item::Wardrobe(l) | Item::Body(l) | Item::Moves(l) => Some(l),
+                    _ => None,
+                };
+                if let Some(lead) = lead {
+                    if settings::character(lead).key != 0 {
+                        settings::add_favorite(lead, settings::character_index(lead), settings::look(lead));
+                        crate::log(&format!("menu: {} favorite {} look {}", lead_name(lead), settings::character(lead).name, settings::look(lead)));
+                        toast_change(lead, "added to favorites", "已加入最愛");
+                        dirty = true;
+                    }
+                }
             }
         }
         // The wheel is ours only while the picker is open.

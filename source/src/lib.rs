@@ -1,7 +1,7 @@
 //! The Protagonist Swap mod, a standalone DLL (grown out of the Vicky mod): it loads into the
 //! runtime (Darner, larp/CNF or VODKA), finds the game's image in memory, places its hooks ("a lead
 //! wears", `wears`), reads its settings from `protagonist-swap.ini` (`settings`), and has a
-//! menu on F5 (`ui`, with `iat` hiding its keys from the game while it is open). `datapatch`
+//! menu on the menu key, F4 by default (`ui`, with `iat` hiding its keys from the game while it is open). `datapatch`
 //! (the Vicky mod's two outfit-data changes in memory) is kept but not used.
 //!
 //! Two ways in:
@@ -16,6 +16,7 @@
 #[allow(dead_code)]
 mod datapatch;
 mod exports;
+mod guard;
 mod hook;
 mod iat;
 mod mem;
@@ -45,7 +46,7 @@ use windows_sys::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 use windows_sys::Win32::System::Threading::{CreateThread, GetCurrentProcess, GetCurrentProcessId};
 
 
-const VERSION: &str = "alpha 2.2";
+const VERSION: &str = "alpha 2.2-zhTW (crash guard)";
 
 /// The game this is for: game_scarlett_master.exe of the Xbox version 1.0.2.1, by its PE header.
 const GAME_MACHINE: u16 = 0x8664;
@@ -163,6 +164,13 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
         return 0;
     }
     log(&format!("game found at 0x{game:X} (game_scarlett_master.exe 1.0.2.1)"));
+    // The crash guard: a fault inside one of the mod's calls of a game routine is caught and
+    // the call left out, instead of ending the game (see `guard`).
+    if guard::install() {
+        log("crash guard on: a fault inside a game call is caught, the call left out, the game goes on");
+    } else {
+        log("crash guard NOT installed: a fault inside a game call ends the game as before");
+    }
     if let Some(line) = settings::reload() {
         log(&line);
     }
@@ -190,7 +198,7 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
     // memory took over a minute and changed only copies the game does not dress her from (seen
     // on 2026-12-05); look 14's plain skin comes as its own look 15, by the game's composer, in
     // a later version.
-    // The menu (F5), with the menu's keys hidden from the game while it is open.
+    // The menu (the menu key, F4 by default), with the menu's keys hidden from the game while it is open.
     if installed {
         log(&iat::install());
         std::thread::spawn(ui::run);

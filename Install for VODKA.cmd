@@ -40,7 +40,7 @@ if exist "%MODS%\vicki-mod.dll" echo NOTE: vicki-mod.dll is in that folder too. 
 if exist "%MODS%\vicky-swap.dll" echo.
 if exist "%MODS%\vicky-swap.dll" echo NOTE: vicky-swap.dll is in that folder too. The two mods must not be used together: delete one of them.
 echo.
-echo Start VODKA as usual and press F5 in the game.
+echo Start VODKA as usual and press F4 in the game to open the menu (the menu key can be changed).
 echo.
 pause
 exit /b 0

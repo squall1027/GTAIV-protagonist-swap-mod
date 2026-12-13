@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicUsize, Ordering::Relaxed};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Wardrobe {
@@ -104,10 +104,19 @@ pub fn other_kind(lead: usize, index: usize) -> bool {
 /// The characters a lead was last given in the picker (ids, newest first, five at most), kept
 /// in the file: the picker shows them first.
 static RECENT: Mutex<[Vec<&'static str>; LEADS]> = Mutex::new([Vec::new(), Vec::new()]);
+/// The lead's favorites (id and the outfit chosen with it, newest first, 25 at most per lead),
+/// kept in the file and shown as their own group in the picker. F on the main screen adds the
+/// lead's current character and outfit; the same character again replaces its record (asked for
+/// 2026-12-08).
+static FAVORITES: Mutex<[Vec<(&'static str, usize)>; LEADS]> = Mutex::new([Vec::new(), Vec::new()]);
+const MOST_FAVORITES: usize = 25;
+/// The highest look number kept: a model has at most 128 looks (0..127), the lead's own among
+/// them. Was 63, which stopped the own-outfit row at 63 of 127 (reported 2026-12-08).
+const MOST_LOOK: usize = 127;
 /// EXPERIMENTAL (alpha 1.5): the lead is built from the character's own model, skeleton and
 /// all, where otherwise the lead keeps their own model and wears the character's look. Off
 /// unless the file or the menu says so. See `wears::build_entered`.
-static BODY: [AtomicBool; LEADS] = [AtomicBool::new(false), AtomicBool::new(false)];
+static BODY: [AtomicU8; LEADS] = [AtomicU8::new(0), AtomicU8::new(0)];
 /// Whether the body switch is offered at all. Off since alpha 1.5 test 6: on test 4 it worked
 /// (a new game with Lucia built from Raul's model and Jason from Vicki's), but the lead built
 /// that way had no voice once rebuilt, no melee, and a red health bar until a save and load
@@ -118,60 +127,6 @@ pub const BODY_SWITCH: bool = true;
 /// TEST 22: whose moves (the brawling style) a lead built from a character's model gets:
 /// 0 the lead's own, 1 the other lead's, 2 the character's own. See `wears::body_lend`.
 static MOVES: [AtomicU8; LEADS] = [AtomicU8::new(0), AtomicU8::new(0)];
-
-/// Alpha 2.2: the key that opens and closes the menu (`menu_key` in the file: F1 to F12, or a
-/// Windows virtual-key code like 0x77). F5 unless the file says otherwise.
-static MENU_KEY: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0x74);
-
-pub fn menu_key() -> u16 {
-    MENU_KEY.load(Relaxed)
-}
-
-/// Named keys besides F1-F12, A-Z, 0-9 and Numpad0-9.
-const KEY_NAMES: [(u16, &str); 13] = [
-    (0x2D, "Insert"), (0x2E, "Delete"), (0x24, "Home"), (0x23, "End"), (0x21, "PageUp"), (0x22, "PageDown"),
-    (0x13, "Pause"), (0x91, "ScrollLock"), (0x09, "Tab"), (0x08, "Backspace"), (0xC0, "Tilde"), (0x6A, "NumpadMultiply"), (0x6D, "NumpadMinus"),
-];
-
-/// A key's name for the menu and the file: "F8", "Insert", "M", "Numpad5", or the code as "0x77".
-pub fn key_name(k: u16) -> String {
-    match k {
-        0x70..=0x7B => format!("F{}", k - 0x6F),
-        0x41..=0x5A | 0x30..=0x39 => (k as u8 as char).to_string(),
-        0x60..=0x69 => format!("Numpad{}", k - 0x60),
-        _ => KEY_NAMES.iter().find(|n| n.0 == k).map_or_else(|| format!("{k:#04x}"), |n| n.1.to_string()),
-    }
-}
-
-pub fn menu_key_name() -> String {
-    key_name(menu_key())
-}
-
-/// Whether a key may open the menu: not the keys the menu itself uses (arrows, Enter, Escape),
-/// not mouse buttons, Shift, Ctrl, Alt or the Windows keys.
-pub fn key_allowed(k: u16) -> bool {
-    (0x08..=0xFE).contains(&k) && !matches!(k, 0x0D | 0x1B | 0x25..=0x28 | 0x10..=0x12 | 0xA0..=0xA5 | 0x5B | 0x5C)
-}
-
-fn parse_menu_key(v: &str) -> Option<u16> {
-    let v = v.trim();
-    let k = if let Some(hex) = v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
-        u16::from_str_radix(hex, 16).ok()?
-    } else {
-        (0x08..=0xFEu16).find(|k| key_name(*k).eq_ignore_ascii_case(v))?
-    };
-    key_allowed(k).then_some(k)
-}
-
-/// Sets the menu key (from the menu's "Menu key" row) and writes the file.
-pub fn set_menu_key(k: u16) {
-    if !key_allowed(k) {
-        return;
-    }
-    let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
-    MENU_KEY.store(k, Relaxed);
-    save();
-}
 
 pub fn moves(lead: usize) -> u8 {
     MOVES[lead].load(Relaxed).min(2)
@@ -204,6 +159,29 @@ pub fn set_moves(lead: usize, moves: u8) {
     save();
 }
 
+/// The key that opens and closes the menu, picked in the menu (F4 by default).
+static MENU_KEY: AtomicU16 = AtomicU16::new(0x73);
+/// The keys offered: the function keys and a few that the menu's own keys never use.
+pub const MENU_KEYS: [(u16, &str); 17] = [
+    (0x70, "F1"), (0x71, "F2"), (0x72, "F3"), (0x73, "F4"), (0x74, "F5"), (0x75, "F6"),
+    (0x76, "F7"), (0x77, "F8"), (0x78, "F9"), (0x79, "F10"), (0x7A, "F11"), (0x7B, "F12"),
+    (0x2D, "Insert"), (0x2E, "Delete"), (0x24, "Home"), (0x23, "End"), (0xC0, "`"),
+];
+
+pub fn menu_key() -> u16 {
+    MENU_KEY.load(Relaxed)
+}
+
+pub fn menu_key_name() -> &'static str {
+    MENU_KEYS.iter().find(|(k, _)| *k == menu_key()).map_or("F4", |(_, n)| n)
+}
+
+pub fn set_menu_key(vk: u16) {
+    let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
+    MENU_KEY.store(vk, Relaxed);
+    save();
+}
+
 /// The places in a lead's list of the characters last picked for them.
 pub fn recent(lead: usize) -> Vec<usize> {
     let ids = RECENT.lock().map(|r| r[lead].clone()).unwrap_or_default();
@@ -214,14 +192,72 @@ fn recent_text(lead: usize) -> String {
     RECENT.lock().map(|r| r[lead].join(", ")).unwrap_or_default()
 }
 
+/// The lead's favorites as (place in the list, outfit chosen with it), newest first.
+pub fn favorites(lead: usize) -> Vec<(usize, usize)> {
+    let saved = FAVORITES.lock().map(|f| f[lead].clone()).unwrap_or_default();
+    saved.iter().filter_map(|(id, look)| roster(lead).iter().position(|c| c.id == *id).map(|i| (i, *look))).collect()
+}
+
+/// F on the main screen: the lead's current character and outfit become a favorite. The same
+/// character replaces its record (its outfit updated, moved to the front); past 25 the oldest
+/// goes. Nothing is kept for the lead themselves.
+pub fn add_favorite(lead: usize, index: usize, look: usize) {
+    let c = &roster(lead)[index.min(roster(lead).len() - 1)];
+    if c.key == 0 {
+        return;
+    }
+    let id = c.id;
+    let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Ok(mut f) = FAVORITES.lock() {
+        f[lead].retain(|(i, _)| *i != id);
+        f[lead].insert(0, (id, look.min(MOST_LOOK)));
+        f[lead].truncate(MOST_FAVORITES);
+    }
+    save();
+}
+
+fn favorites_text(lead: usize) -> String {
+    FAVORITES.lock().map(|f| f[lead].iter().map(|(id, look)| format!("{id}:{look}")).collect::<Vec<_>>().join(", ")).unwrap_or_default()
+}
+
+/// D on a favorite in the picker: drop that record. Returns the outfit it kept, if it was one.
+pub fn remove_favorite(lead: usize, index: usize) -> Option<usize> {
+    let id = roster(lead)[index.min(roster(lead).len() - 1)].id;
+    let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut removed = None;
+    if let Ok(mut f) = FAVORITES.lock() {
+        if let Some(at) = f[lead].iter().position(|(i, _)| *i == id) {
+            removed = Some(f[lead].remove(at).1);
+        }
+    }
+    if removed.is_some() {
+        save();
+    }
+    removed
+}
+
 /// Whether the lead is to be built from the character's own model (experimental).
 pub fn body_theirs(lead: usize) -> bool {
-    BODY_SWITCH && BODY[lead].load(Relaxed)
+    BODY_SWITCH && BODY[lead].load(Relaxed) == 1
+}
+
+/// EXPERIMENTAL: Jason's ped built from Lucia's model (a female lead body that never changes
+/// with the character picked, so swaps stay live) in the character's look; Lucia's own voice.
+pub fn body_lucia(lead: usize) -> bool {
+    BODY_SWITCH && lead == 1 && BODY[lead].load(Relaxed) == 2
+}
+
+pub fn body_mode(lead: usize) -> u8 {
+    BODY[lead].load(Relaxed).min(2)
 }
 
 /// What the file says of the body switch, kept as it is while the switch is not offered.
 fn body_text(lead: usize) -> &'static str {
-    if BODY[lead].load(Relaxed) { "theirs" } else { "own" }
+    match BODY[lead].load(Relaxed) {
+        1 => "theirs",
+        2 => "lucia",
+        _ => "own",
+    }
 }
 /// Both leads start as themselves; a character is chosen in the menu.
 static CHARACTER: [AtomicUsize; LEADS] = [AtomicUsize::new(0), AtomicUsize::new(0)];
@@ -230,10 +266,16 @@ static LOOK: [AtomicUsize; LEADS] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 /// Lucia herself does not), Jason's 1.
 static WARDROBE: [AtomicU8; LEADS] = [AtomicU8::new(2), AtomicU8::new(1)];
 static RESTORE: AtomicBool = AtomicBool::new(false);
+/// The menu's language: 1 Traditional Chinese (the default), 0 English.
+static LANG: AtomicU8 = AtomicU8::new(1);
 /// "Swap places" (alpha 1.3): the character a lead plays as is shown as that lead wherever the
 /// game has them, so that no scene shows the same character twice (off unless the file or the
 /// menu says on).
 static PLACES: AtomicBool = AtomicBool::new(false);
+/// "Quick cycle" (asked for 2026-12-08): Left and Right on a lead's "plays as" row step through
+/// every character of the list, not only the lead and the main cast. Off unless the file or the
+/// menu says on; the picker is unchanged either way.
+static QUICK_ALL: AtomicBool = AtomicBool::new(false);
 /// Whether Lucia has ever played as another character with this settings file. Only then does
 /// the mod give her her own look back when she is herself again (`wears::Lead::worn`, "the way
 /// back"). Before alpha 1.3.1 that ran for everyone, also with nothing chosen yet: a report of
@@ -272,6 +314,17 @@ pub fn restore() -> bool {
     RESTORE.load(Relaxed)
 }
 
+/// Whether the menu speaks Traditional Chinese.
+pub fn zh() -> bool {
+    LANG.load(Relaxed) != 0
+}
+
+pub fn set_lang(zh: bool) {
+    let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
+    LANG.store(u8::from(zh), Relaxed);
+    save();
+}
+
 /// Whether a lead has ever played as another character (see [`SWAPPED`]).
 pub fn swapped(lead: usize) -> bool {
     SWAPPED[lead].load(Relaxed)
@@ -282,19 +335,27 @@ pub fn swap_places() -> bool {
     PLACES.load(Relaxed)
 }
 
+/// Whether Left and Right on "plays as" step through every character (the quick-cycle switch).
+pub fn quick_all() -> bool {
+    QUICK_ALL.load(Relaxed)
+}
+
 const HEAD: &str = "\
 ; The Protagonist Swap mod (standalone DLL). Read again while the game runs.
-; F5 in the game opens the menu, where all of these are set; its changes are written here.
+; The menu key (F4 by default, see menu_key below) opens the menu in the game, where all of these are set; its changes are written here.
 ; mod: on, or off (both leads as the game has them).
-; lucia: lucia (herself), or a character's id as the F5 picker lists them (vicki, mandy, baelux, roxy, raul, mia, kat, ...).   lucia_look: that character's outfit, from 0.
+; language: zh-TW (Traditional Chinese menu, the default) or en (English). 選單語言：zh-TW 繁體中文或 en 英文。
+; menu_key: the key that opens and closes the menu: F1..F12, Insert, Delete, Home, End or ` (F4 by default). 選單按鍵。
+; lucia: lucia (herself), or a character's id as the picker lists them (vicki, mandy, baelux, roxy, raul, mia, kat, ...).   lucia_look: that character's outfit, from 0.
 ; wardrobe: off (always the look above) or on (the game's wardrobe, barber and shops on Lucia).
 ; jason_wardrobe: off or on, the same for Jason.
 ; jason: jason (himself), or a character's id (cal, boobie, drequan, raul, brian, vicki, mattia, ...).   jason_look: that character's outfit, from 0.
 ; swap_places: on, the character a lead plays as is shown as that lead (no doubles in scenes); off, as the game has them.
-; lucia_body, jason_body: own (the lead keeps their own skeleton and wears the character's look) or theirs (EXPERIMENTAL: the lead is built from the character's own model; shows after a load).
+; quick_all: on, Left/Right on a plays-as row step through every character; off, only the lead and the main cast. 快轉所有角色開關。
+; lucia_body, jason_body: own (the lead keeps their own skeleton and wears the character's look) or theirs (EXPERIMENTAL: the lead is built from the character's own model; shows after a load). jason_body also: lucia (EXPERIMENTAL: Jason built from Lucia's model in the character's look, Lucia's voice; swaps stay live).
 ; lucia_moves, jason_moves: with body theirs, whose fighting moves the lead gets: own (the lead's), other (the other lead's) or theirs (the character's own); shows after a load.
-; menu_key: the key that opens and closes the menu (also set in the menu itself): F1 to F12, A to Z, 0 to 9, Numpad0 to Numpad9, Insert, Delete, Home, End, PageUp, PageDown, Pause, ScrollLock, Tab, or a Windows virtual-key code like 0x2D. F5 by default.
 ; lucia_recent, jason_recent: the characters last picked, kept by the mod for the picker.
+; lucia_favorites, jason_favorites: id:outfit pairs, the lead's favorites (F on the main screen), 25 at most, shown first in the picker. 我的最愛：角色id:服裝編號。
 ; lucia_was_swapped, jason_was_swapped: kept by the mod (yes once that lead has played as someone else: only then is their own look given back).
 ";
 
@@ -305,8 +366,10 @@ pub fn file() -> Option<PathBuf> {
 fn text_now() -> String {
     let head: String = HEAD.lines().map(|l| format!("{l}\r\n")).collect();
     format!(
-        "{head}mod = {}\r\nlucia = {}\r\nlucia_look = {}\r\nwardrobe = {}\r\njason = {}\r\njason_look = {}\r\njason_wardrobe = {}\r\nswap_places = {}\r\nlucia_was_swapped = {}\r\njason_was_swapped = {}\r\nlucia_body = {}\r\njason_body = {}\r\nlucia_moves = {}\r\njason_moves = {}\r\nmenu_key = {}\r\nlend_extra = {}\r\nlucia_recent = {}\r\njason_recent = {}\r\n",
+        "{head}mod = {}\r\nlanguage = {}\r\nmenu_key = {}\r\nlucia = {}\r\nlucia_look = {}\r\nwardrobe = {}\r\njason = {}\r\njason_look = {}\r\njason_wardrobe = {}\r\nswap_places = {}\r\nquick_all = {}\r\nlucia_was_swapped = {}\r\njason_was_swapped = {}\r\nlucia_body = {}\r\njason_body = {}\r\nlucia_moves = {}\r\njason_moves = {}\r\nlend_extra = {}\r\nlucia_recent = {}\r\njason_recent = {}\r\nlucia_favorites = {}\r\njason_favorites = {}\r\n",
         if restore() { "off" } else { "on" },
+        if zh() { "zh-TW" } else { "en" },
+        menu_key_name(),
         character(0).id,
         look(0),
         if wardrobe(0) == Wardrobe::Off { "off" } else { "on" },
@@ -314,16 +377,18 @@ fn text_now() -> String {
         look(1),
         if wardrobe(1) == Wardrobe::Off { "off" } else { "on" },
         if swap_places() { "on" } else { "off" },
+        if quick_all() { "on" } else { "off" },
         if swapped(0) { "yes" } else { "no" },
         if swapped(1) { "yes" } else { "no" },
         body_text(0),
         body_text(1),
         moves_text(0),
         moves_text(1),
-        menu_key_name(),
         lend_extra_text(),
         recent_text(0),
         recent_text(1),
+        favorites_text(0),
+        favorites_text(1),
     )
 }
 
@@ -359,6 +424,12 @@ pub fn reload() -> Option<String> {
         let named = |lead: usize| roster(lead).iter().position(|c| c.id == v);
         match k.as_str() {
             "mod" => RESTORE.store(matches!(v.as_str(), "off" | "0"), Relaxed),
+            "language" => LANG.store(u8::from(!matches!(v.as_str(), "en" | "english" | "0")), Relaxed),
+            "menu_key" => {
+                if let Some((k, _)) = MENU_KEYS.iter().find(|(_, n)| n.eq_ignore_ascii_case(v.trim())) {
+                    MENU_KEY.store(*k, Relaxed);
+                }
+            }
             "wardrobe" | "lucia_wardrobe" => WARDROBE[0].store(
                 match v.as_str() {
                     // "on" is what "auto" was (and "auto" is still read): the menu has
@@ -370,15 +441,15 @@ pub fn reload() -> Option<String> {
             ),
             "jason_wardrobe" => WARDROBE[1].store(if matches!(v.as_str(), "off" | "0") { 0 } else { 1 }, Relaxed),
             "swap_places" => PLACES.store(matches!(v.as_str(), "on" | "1"), Relaxed),
-            "lucia_body" => BODY[0].store(v == "theirs", Relaxed),
-            "jason_body" => BODY[1].store(v == "theirs", Relaxed),
+            "quick_all" => QUICK_ALL.store(matches!(v.as_str(), "on" | "1"), Relaxed),
+            "lucia_body" => BODY[0].store(match v.as_str() { "theirs" => 1, _ => 0 }, Relaxed),
+            "jason_body" => BODY[1].store(match v.as_str() { "theirs" => 1, "lucia" => 2, _ => 0 }, Relaxed),
             "lend_extra" => {
                 let list: Vec<usize> = v.split(',').filter_map(|x| usize::from_str_radix(x.trim().trim_start_matches("0x").trim_start_matches('+'), 16).ok()).collect();
                 if let Ok(mut e) = LEND_EXTRA.lock() {
                     *e = list;
                 }
             }
-            "menu_key" => MENU_KEY.store(parse_menu_key(&v).unwrap_or(0x74), Relaxed),
             "lucia_moves" | "jason_moves" => MOVES[usize::from(k == "jason_moves")].store(
                 match v.as_str() {
                     "other" => 1,
@@ -392,6 +463,29 @@ pub fn reload() -> Option<String> {
                 let ids: Vec<&'static str> = v.split(',').filter_map(|id| roster(lead).iter().find(|c| c.key != 0 && c.id == id.trim()).map(|c| c.id)).take(5).collect();
                 if let Ok(mut r) = RECENT.lock() {
                     r[lead] = ids;
+                }
+            }
+            "lucia_favorites" | "jason_favorites" => {
+                let lead = usize::from(k == "jason_favorites");
+                let mut list: Vec<(&'static str, usize)> = Vec::new();
+                for part in v.split(',') {
+                    let part = part.trim();
+                    if part.is_empty() {
+                        continue;
+                    }
+                    let (id, look) = part.split_once(':').unwrap_or((part, "0"));
+                    let look = look.trim().parse::<usize>().unwrap_or(0).min(MOST_LOOK);
+                    if let Some(c) = roster(lead).iter().find(|c| c.key != 0 && c.id == id.trim()) {
+                        if !list.iter().any(|(i, _)| *i == c.id) {
+                            list.push((c.id, look));
+                        }
+                    }
+                    if list.len() >= MOST_FAVORITES {
+                        break;
+                    }
+                }
+                if let Ok(mut f) = FAVORITES.lock() {
+                    f[lead] = list;
                 }
             }
             "lucia_was_swapped" => {
@@ -408,12 +502,12 @@ pub fn reload() -> Option<String> {
             // `look` is alpha 4.0's name for Lucia's.
             "look" | "lucia_look" => {
                 if let Some(n) = number {
-                    LOOK[0].store(n, Relaxed);
+                    LOOK[0].store(n.min(MOST_LOOK), Relaxed);
                 }
             }
             "jason_look" => {
                 if let Some(n) = number {
-                    LOOK[1].store(n, Relaxed);
+                    LOOK[1].store(n.min(MOST_LOOK), Relaxed);
                 }
             }
             "lucia" => {
@@ -449,7 +543,7 @@ pub fn reload() -> Option<String> {
 /// the wardrobe on in the menu gives the clothes back to the game. The last of the two wins.
 pub fn set_look(lead: usize, n: usize) {
     let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
-    LOOK[lead].store(n.min(63), Relaxed);
+    LOOK[lead].store(n.min(MOST_LOOK), Relaxed);
     WARDROBE[lead].store(0, Relaxed);
     save();
 }
@@ -484,15 +578,21 @@ pub fn set_wardrobe(lead: usize, w: Wardrobe) {
     save();
 }
 
-pub fn set_body(lead: usize, theirs: bool) {
+pub fn set_body(lead: usize, mode: u8) {
     let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
-    BODY[lead].store(theirs, Relaxed);
+    BODY[lead].store(mode.min(2), Relaxed);
     save();
 }
 
 pub fn set_swap_places(on: bool) {
     let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
     PLACES.store(on, Relaxed);
+    save();
+}
+
+pub fn set_quick_all(on: bool) {
+    let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
+    QUICK_ALL.store(on, Relaxed);
     save();
 }
 

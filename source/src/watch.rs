@@ -12,6 +12,9 @@
 //! game's tables the cover rules use. Every read goes through `mem` (a read of our own process
 //! that fails instead of faulting), so a pointer that went stale mid-read costs a line, not the
 //! game.
+// The F6 research key that reaches `dump` was not ported (features-only merge), so this
+// diagnostics module is inert in this build; kept for parity with upstream alpha 2.1.
+#![allow(dead_code)]
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering::Relaxed};

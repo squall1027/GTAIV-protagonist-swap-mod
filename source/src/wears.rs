@@ -20,6 +20,7 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
+use crate::guard;
 use crate::hook::{self, Patch, Regs};
 use crate::mem;
 use crate::settings::{self, Wardrobe};
@@ -130,6 +131,8 @@ pub struct Lead {
     record: AtomicUsize,
     number: AtomicUsize,
     own_look: AtomicUsize,
+    /// How many looks the lead's own model has (0 until known): for choosing their own outfit.
+    own_count: AtomicUsize,
     /// The 16 bytes of ours that hold the other character's look, handed to the game.
     look: AtomicUsize,
     /// The character those bytes are of (its model key; 0: none taken yet), the hash its looks
@@ -153,6 +156,13 @@ pub struct Lead {
     /// The pieces of the look the lead wears now (the other character's body and clothes), for
     /// the guard against outfits with no body. Empty: not known.
     wearing_pieces: Mutex<Pieces>,
+    /// The pieces of the character's default look (look 0): the whole body the game's wardrobe
+    /// composes from, which a revealing worn look lists only part of. Empty: not known.
+    default_pieces: Mutex<Pieces>,
+    /// The composer's base state of this lead's wardrobe (0: not seen yet). The game keeps one
+    /// per lead and never refreshes it when the mod swaps characters, so it is how a stale base
+    /// is told apart from another lead's.
+    base_id: AtomicUsize,
     /// The base skin (see [`BASE_SKIN_OFF`]): the composer's state the look lives in (0: none
     /// yet), the 16 bytes of ours that hold the character's last look (its files are the base
     /// skin's), whether the base skin is what the lead wears now, whether it has been made in
@@ -177,6 +187,7 @@ impl Lead {
             record: AtomicUsize::new(0),
             number: AtomicUsize::new(NO_MODEL as usize),
             own_look: AtomicUsize::new(0),
+            own_count: AtomicUsize::new(0),
             look: AtomicUsize::new(0),
             other: AtomicU64::new(0),
             other_number: AtomicUsize::new(NO_MODEL as usize),
@@ -189,6 +200,8 @@ impl Lead {
             busy: AtomicBool::new(false),
             loaded: AtomicBool::new(true),
             wearing_pieces: Mutex::new(Vec::new()),
+            default_pieces: Mutex::new(Vec::new()),
+            base_id: AtomicUsize::new(0),
             skin_state: AtomicUsize::new(0),
             skin_files: AtomicUsize::new(0),
             skin_worn: AtomicBool::new(false),
@@ -205,7 +218,11 @@ static LEADS: [Lead; settings::LEADS] = [Lead::new(0, "Lucia", LUCIA_KEY), Lead:
 /// For the menu: how many looks the character a lead wears has (0: not known yet).
 pub fn looks(lead: usize) -> usize {
     let l = &LEADS[lead];
-    if l.other.load(Relaxed) == settings::character(lead).key { l.looks.load(Relaxed) } else { 0 }
+    let key = settings::character(lead).key;
+    if key == 0 {
+        return l.own_count.load(Relaxed);
+    }
+    if l.other.load(Relaxed) == key { l.looks.load(Relaxed) } else { 0 }
 }
 
 /// How many looks the mod adds to those of the character a lead is to wear: Vicki's base skin.
@@ -216,11 +233,21 @@ pub fn extra_looks(lead: usize) -> usize {
 /// For the menu: how it stands with the character a lead is to wear.
 pub fn status(lead: usize) -> usize {
     let l = &LEADS[lead];
-    if l.other.load(Relaxed) == settings::character(lead).key { l.status.load(Relaxed) } else { NOT_YET }
+    let key = settings::character(lead).key;
+    if key == 0 {
+        return if l.own_count.load(Relaxed) > 0 { READY } else if l.record.load(Relaxed) != 0 { NO_LOOKS } else { NOT_YET };
+    }
+    if l.other.load(Relaxed) == key { l.status.load(Relaxed) } else { NOT_YET }
 }
 
 fn at(rva: usize) -> usize {
     BASE.load(Relaxed) + rva
+}
+
+/// A call of one of the game's routines through the crash guard: `None` when it faulted inside
+/// the game and was left out (see `guard`).
+fn gcall(f: usize, args: [u64; 6], what: &str) -> Option<u64> {
+    unsafe { guard::call(f, args, what) }
 }
 
 #[derive(Clone, Copy)]
@@ -264,33 +291,23 @@ fn local_player() -> u64 {
     mem::u64(at(LOCAL_PLAYER)).unwrap_or(0)
 }
 
-type DefaultLook = unsafe extern "C" fn(*mut u8, u32, u32);
-type LoadLook = unsafe extern "C" fn(*mut u8, u32, *const u8, u8);
-type OutfitRecordOf = unsafe extern "C" fn(*const u8) -> u64;
-type Dress = unsafe extern "C" fn(u64, *const u8, u8, u64, *const u8, *const u8) -> u8;
-
-/// The game's routines this calls, on its own threads, with the arguments its own code gives them.
-fn default_look() -> DefaultLook {
-    unsafe { std::mem::transmute(at(DEFAULT_LOOK)) }
-}
-fn load_look() -> LoadLook {
-    unsafe { std::mem::transmute(at(LOAD_LOOK)) }
-}
-
 /// A model's look of that number, as the game's routine fills it (12 bytes of the 16), and the
-/// hash it is filed under.
-fn look_of(number: u32, index: usize) -> ([u8; 16], u32) {
+/// hash it is filed under. `None`: the call faulted inside the game (a character not fully
+/// loaded) and was left out by the crash guard.
+fn look_of(number: u32, index: usize) -> Option<([u8; 16], u32)> {
     let mut look = [0u8; 16];
-    // SAFETY: the game's routine that fills a model's default appearance, 16 bytes of ours.
-    unsafe { default_look()(look.as_mut_ptr(), number, index as u32) };
-    (look, u32::from_le_bytes([look[4], look[5], look[6], look[7]]))
+    // SAFETY: the game's routine that fills a model's default appearance, 16 bytes of ours,
+    // through the crash guard.
+    unsafe { guard::call(at(DEFAULT_LOOK), [look.as_mut_ptr() as u64, u64::from(number), index as u64, 0, 0, 0], "the default-look routine (game+0x5b56080)") }?;
+    Some((look, u32::from_le_bytes([look[4], look[5], look[6], look[7]])))
 }
 
-/// Has the game load a look's files for a model, as its make-the-player routine does.
+/// Has the game load a look's files for a model, as its make-the-player routine does. A fault
+/// inside the loader is left out by the crash guard (the look may then not show).
 fn ask_files(number: u32, look: usize) {
     let out: &'static mut [u8; 0x40] = Box::leak(Box::new([0u8; 0x40]));
     // SAFETY: the game's loader with the arguments its make-the-player routine gives it.
-    unsafe { load_look()(out.as_mut_ptr(), number, look as *const u8, 1) };
+    unsafe { guard::call(at(LOAD_LOOK), [out.as_mut_ptr() as u64, u64::from(number), look as u64, 1, 0, 0], "the look-file loader (game+0x5bafa20)") };
 }
 
 impl Lead {
@@ -307,10 +324,30 @@ impl Lead {
             return false;
         }
         if self.record.load(Relaxed) == 0 {
-            let look: &'static mut [u8; 16] = Box::leak(Box::new(look_of(own.number, 0).0));
+            let Some((own_look, _)) = look_of(own.number, 0) else {
+                self.busy.store(false, Relaxed);
+                return false;
+            };
+            let look: &'static mut [u8; 16] = Box::leak(Box::new(own_look));
             self.own_look.store(look.as_ptr() as usize, Relaxed);
             self.number.store(own.number as usize, Relaxed);
             self.record.store(own.record, Relaxed);
+            // The lead's own looks, counted the way `take` counts a character's: for as long as
+            // the look is filed under the model's own hash and is not the first one again.
+            let filed = mem::u32(own.record + RECORD_WARDROBE).unwrap_or(0);
+            let (mut count, mut first) = (0usize, 0u32);
+            while filed != 0 && count < MOST_LOOKS {
+                let Some((look, under)) = look_of(own.number, count) else { break };
+                let id = u32::from_le_bytes([look[0], look[1], look[2], look[3]]);
+                if under != filed || (count > 0 && id == first) {
+                    break;
+                }
+                if count == 0 {
+                    first = id;
+                }
+                count += 1;
+            }
+            self.own_count.store(count, Relaxed);
         }
         self.busy.store(false, Relaxed);
         true
@@ -318,10 +355,20 @@ impl Lead {
 
     /// Whether the lead is to wear another character now, and that character's look is taken.
     fn wearing(&self) -> bool {
-        let key = settings::character(self.index).key;
-        if key == 0 || settings::restore() || !self.known() {
+        if settings::restore() || !self.known() {
             return false;
         }
+        let key = settings::character(self.index).key;
+        // Themselves: their own model is worn only when a look other than the default is picked;
+        // at the default (0) the game's own outfit is left as it is.
+        let key = if key == 0 {
+            if settings::look(self.index) == 0 {
+                return false;
+            }
+            self.key
+        } else {
+            key
+        };
         if self.other.load(Relaxed) == key {
             return self.status.load(Relaxed) == READY;
         }
@@ -347,12 +394,26 @@ impl Lead {
             return false;
         };
         let filed = mem::u32(other.record + RECORD_WARDROBE).unwrap_or(0);
+        say(format_args!("{} wears: reading {who}'s looks (model {}, filed {filed:#010x})", self.name, other.number));
         // The character's looks: numbers from 0 for as long as the look is filed under the
         // character's own hash and is not the first one again.
         let mut count = 0;
         let mut first = 0u32;
         while filed != 0 && count < MOST_LOOKS {
-            let (look, under) = look_of(other.number, count);
+            let Some((look, under)) = look_of(other.number, count) else {
+                // The game faulted reading this look. The first one: the character cannot be
+                // worn (not tried again until it is picked anew). A later one: the looks read
+                // so far are kept, as if the list ended here.
+                if count == 0 {
+                    self.looks.store(0, Relaxed);
+                    self.status.store(NO_LOOKS, Relaxed);
+                    self.other.store(key, Relaxed);
+                    say(format_args!("{} wears: {who} (model {}): the game faulted reading its first look: cannot be worn, left as the game has them", self.name, other.number));
+                    return false;
+                }
+                say(format_args!("{} wears: {who}: the game faulted reading look {count}: the {count} looks read so far are kept", self.name));
+                break;
+            };
             let id = u32::from_le_bytes([look[0], look[1], look[2], look[3]]);
             if under != filed || (count > 0 && id == first) {
                 break;
@@ -372,12 +433,32 @@ impl Lead {
             ));
             return false;
         }
+        // The whole body the game's wardrobe composes from: the default look's pieces.
+        if let Some((zero, _)) = look_of(other.number, 0) {
+            if let Some(p) = look_pieces(zero.as_ptr() as u64) {
+                if let Ok(mut d) = self.default_pieces.lock() {
+                    *d = p;
+                }
+            }
+        }
         // The look asked for: one of the character's own, or the one the mod adds after them
         // (Vicki's base skin); if that cannot be made, her last look.
         let asked = settings::look(self.index).min(count - 1 + extra_looks(self.index));
         let skin = if asked == count { self.base_skin(other.number, count, filed) } else { None };
         let index = if skin.is_some() { count } else { asked.min(count - 1) };
-        let new = skin.unwrap_or_else(|| look_of(other.number, index).0);
+        let new = match skin {
+            Some(made) => made,
+            None => match look_of(other.number, index) {
+                Some((look, _)) => look,
+                None => {
+                    self.looks.store(0, Relaxed);
+                    self.status.store(NO_LOOKS, Relaxed);
+                    self.other.store(key, Relaxed);
+                    say(format_args!("{} wears: {who}: the game faulted reading look {index} again: cannot be worn, left as the game has them", self.name));
+                    return false;
+                }
+            },
+        };
         let look = match self.look.load(Relaxed) {
             0 => {
                 let fresh: &'static mut [u8; 16] = Box::leak(Box::new([0u8; 16]));
@@ -390,7 +471,7 @@ impl Lead {
         unsafe { std::ptr::copy_nonoverlapping(new.as_ptr(), look as *mut u8, 12) };
         self.skin_worn.store(skin.is_some(), Relaxed);
         if skin.is_none() {
-            ask_files(self.number.load(Relaxed) as u32, look);
+            ask_files(self.files_model(), look);
             self.note_pieces(look, who);
         }
         self.filed.store(filed as usize, Relaxed);
@@ -418,22 +499,25 @@ impl Lead {
     fn dress_player(&self, look: usize, what: &str) -> bool {
         let player = local_player();
         let model = mem::u64(player as usize + 0x20);
-        let theirs = self.body_theirs() && model == Some(self.other_record.load(Relaxed) as u64);
+        // The body mode's model is this lead's ped even while the mod is OFF (restoring): the
+        // setting, not the live `body_lucia`/`body_theirs` (both false while restoring), decides,
+        // so the switch back dresses the ped at once instead of at the game's next dress.
+        let theirs = settings::body_theirs(self.index) && model == Some(self.other_record.load(Relaxed) as u64)
+            || settings::body_lucia(self.index) && model == Some(LEADS[0].record.load(Relaxed) as u64);
         if player == 0 || (model != Some(self.record.load(Relaxed) as u64) && !theirs) {
             say(format_args!("  the player is not {} now: it shows when the game next dresses them", self.name));
             return true;
         }
-        // SAFETY: two of the game's routines with the arguments its own code gives them.
-        let (record_of, dress): (OutfitRecordOf, Dress) = unsafe { (std::mem::transmute(at(OUTFIT_RECORD_OF)), std::mem::transmute(at(DRESS))) };
-        // SAFETY: as above, on the game's own thread.
-        let record = unsafe { record_of(look as *const u8) } as usize;
+        // SAFETY: two of the game's routines with the arguments its own code gives them,
+        // through the crash guard, on the game's own thread.
+        let record = unsafe { guard::call(at(OUTFIT_RECORD_OF), [look as u64, 0, 0, 0, 0, 0], "the outfit-record routine (game+0x2778940)") }.unwrap_or(0) as usize;
         let Some(token) = mem::u64(record + 0x3d8).filter(|_| record >= 0x1_0000) else {
             say(format_args!("  the outfit record of {what} was not found: it shows when the game next dresses them"));
             return false;
         };
         let blocks = [[0u8; 32]; 2];
         // SAFETY: as above; the blocks are ours and empty.
-        let done = unsafe { dress(player, look as *const u8, 2, token, blocks[0].as_ptr(), blocks[1].as_ptr()) };
+        let done = unsafe { guard::call(at(DRESS), [player, look as u64, 2, token, blocks[0].as_ptr() as u64, blocks[1].as_ptr() as u64], "the dress routine (game+0x19e4e60)") }.unwrap_or(0);
         say(format_args!("  the game was asked to dress the player's ped at {player:#x} in {what}: {}", if done != 0 { "taken" } else { "refused" }));
         done != 0
     }
@@ -454,7 +538,10 @@ impl Lead {
         let new = match skin {
             Some(made) => made,
             None => {
-                let (new, under) = look_of(other.number, index);
+                let Some((new, under)) = look_of(other.number, index) else {
+                    say(format_args!("{} wears: {}'s look {index} could not be read: the look stays as it is", self.name, settings::character(self.index).name));
+                    return;
+                };
                 if under as usize != self.filed.load(Relaxed) {
                     say(format_args!("{} wears: {} has no look {index}: the look stays as it is", self.name, settings::character(self.index).name));
                     return;
@@ -467,7 +554,7 @@ impl Lead {
         unsafe { std::ptr::copy_nonoverlapping(new.as_ptr(), look as *mut u8, 12) };
         self.skin_worn.store(skin.is_some(), Relaxed);
         if skin.is_none() {
-            ask_files(self.number.load(Relaxed) as u32, look);
+            ask_files(self.files_model(), look);
             self.note_pieces(look, settings::character(self.index).name);
         }
         say(format_args!(
@@ -493,7 +580,10 @@ impl Lead {
     /// made again. `None`: it could not be made now.
     fn base_skin(&self, number: u32, count: usize, filed: u32) -> Option<[u8; 16]> {
         let who = settings::character(self.index).name;
-        let (last, _) = look_of(number, count - 1);
+        let Some((last, _)) = look_of(number, count - 1) else {
+            say(format_args!("{} wears: {who}'s base skin: the last look could not be read: not made", self.name));
+            return None;
+        };
         let files = match self.skin_files.load(Relaxed) {
             0 => {
                 let fresh: &'static mut [u8; 16] = Box::leak(Box::new([0u8; 16]));
@@ -517,41 +607,50 @@ impl Lead {
         let mut made = false;
         // SAFETY: on the game's own thread, under the game's lock for its composer, with a state
         // that is ours; the routines get the arguments the game's own composer gives them (as
-        // the test builds 0.5.3 to 0.5.6 did).
+        // the test builds 0.5.3 to 0.5.6 did). Each call goes through the crash guard; on a
+        // fault the state is given back and the lock left as the game's composer needs it.
         unsafe {
-            (c.lock)(c.the_lock);
+            let locked = gcall(c.lock as usize, [c.the_lock as u64, 0, 0, 0, 0, 0], "the composer lock").is_some();
             let mut state = self.skin_state.load(Relaxed) as u32;
-            if state != 0 && stale {
+            if locked && state != 0 && stale {
                 // The state of the session before is given back first.
-                (c.clear)(state);
-                (c.release)(state);
+                let _ = gcall(c.clear as usize, [u64::from(state), 0, 0, 0, 0, 0], "the composer's clear");
+                let _ = gcall(c.release as usize, [u64::from(state), 0, 0, 0, 0, 0], "the composer's release");
                 state = 0;
             }
-            if state == 0 {
+            if locked && state == 0 {
                 let (mut fresh, mut reused) = (0u32, 0u8);
-                (c.alloc)(&mut fresh, &mut reused, 1);
-                if fresh != 0 && fresh != u32::MAX {
+                if gcall(c.alloc as usize, [&mut fresh as *mut u32 as u64, &mut reused as *mut u8 as u64, 1, 0, 0, 0], "the composer's allocator").is_some()
+                    && fresh != 0
+                    && fresh != u32::MAX
+                {
                     state = fresh;
                 }
                 self.skin_state.store(state as usize, Relaxed);
             }
-            if state != 0 {
-                (c.clear)(state);
+            if locked && state != 0 {
+                let mut ok = gcall(c.clear as usize, [u64::from(state), 0, 0, 0, 0, 0], "the composer's clear").is_some();
                 for piece in &pieces {
+                    if !ok {
+                        break;
+                    }
                     let pair = [piece.0, piece.1];
-                    (c.add)(pair.as_ptr(), state, 0, 0);
+                    ok = gcall(c.add as usize, [pair.as_ptr() as u64, u64::from(state), 0, 0, 0, 0], "the composer's add").is_some();
                 }
-                let entry = (c.entry_of)(state) as usize;
+                let entry = if ok { gcall(c.entry_of as usize, [u64::from(state), 0, 0, 0, 0, 0], "the composer's entry reader").unwrap_or(0) as usize } else { 0 };
                 if entry >= 0x1_0000 && mem::u32(entry + 4).is_some() {
                     if mem::u32(entry + 4) == Some(0) {
                         ((entry + 4) as *mut u32).write_unaligned(filed ^ 0x5a5a_0015);
                     }
-                    (c.recompute)(entry as u64);
-                    (c.make)(out.0.as_mut_ptr(), entry as u64, 1, place.0.as_ptr(), blocks[0].as_ptr(), blocks[1].as_ptr());
-                    made = out.0[..8] != [0u8; 8];
+                    let _ = gcall(c.recompute as usize, [entry as u64, 0, 0, 0, 0, 0], "the composer's recompute");
+                    if gcall(c.make as usize, [out.0.as_mut_ptr() as u64, entry as u64, 1, place.0.as_ptr() as u64, blocks[0].as_ptr() as u64, blocks[1].as_ptr() as u64], "the composer's make").is_some() {
+                        made = out.0[..8] != [0u8; 8];
+                    }
                 }
             }
-            (c.unlock)(c.the_lock);
+            if locked {
+                let _ = gcall(c.unlock as usize, [c.the_lock as u64, 0, 0, 0, 0, 0], "the composer unlock");
+            }
         }
         say(format_args!(
             "{} wears: {who}'s base skin: look {} has {} pieces, {} left out, {} put together: {}",
@@ -600,7 +699,17 @@ impl Lead {
         if !self.known() || own == 0 {
             return;
         }
-        ask_files(self.number.load(Relaxed) as u32, own);
+        // The ped may still be the body mode's model (Lucia's, the character's): the own look's
+        // files are asked for that model, so the switch back is immediate, not at the next load.
+        let model = mem::u64(local_player() as usize + 0x20);
+        let number = if settings::body_lucia(self.index) && model == Some(LEADS[0].record.load(Relaxed) as u64) {
+            LEADS[0].number.load(Relaxed)
+        } else if settings::body_theirs(self.index) && model == Some(self.other_record.load(Relaxed) as u64) {
+            self.other_number.load(Relaxed)
+        } else {
+            self.number.load(Relaxed)
+        };
+        ask_files(number as u32, own);
         self.dress_player(own, "their own default look");
     }
 
@@ -787,7 +896,10 @@ impl Lead {
                 // save's clothes in place of some of hers): two thirds leaves room both ways.
                 // With the files asked for early (`ready_early`) the game should no longer
                 // hand such an outfit over at a load at all; this stays for what is left.
-                let bodiless = pieces.is_some() && of > 0 && !hers && held * 3 < of * 2;
+                // An outfit that holds most of the default look's body is not bodiless even
+                // when the worn look is a revealing one that lists only part of that body
+                // (`has_default_body`): the wardrobe composes from the whole body.
+                let bodiless = pieces.is_some() && of > 0 && !hers && held * 3 < of * 2 && !self.has_default_body(pieces.as_ref());
                 let through = match mode {
                     Wardrobe::On => !bodiless,
                     _ => !hers && !bodiless,
@@ -849,6 +961,27 @@ impl Lead {
             && self.other_number.load(Relaxed) != NO_MODEL as usize
     }
 
+    /// "Body: Lucia's" (experimental, Jason only): the ped is built from Lucia's model in the
+    /// character's look. The body never changes with the character picked, so swaps stay live;
+    /// Lucia's identity is left as it is, so the voice is Lucia's (female).
+    fn body_lucia(&self) -> bool {
+        let key = settings::character(self.index).key;
+        settings::body_lucia(self.index)
+            && key != 0
+            && !settings::restore()
+            && self.other.load(Relaxed) == key
+            && self.status.load(Relaxed) == READY
+    }
+
+    /// The model whose files the picked look is asked for: Lucia's while her body is lent.
+    fn files_model(&self) -> u32 {
+        if settings::body_lucia(self.index) && settings::character(self.index).key != 0 && !settings::restore() {
+            LEADS[0].number.load(Relaxed) as u32
+        } else {
+            self.number.load(Relaxed) as u32
+        }
+    }
+
     /// "Body: theirs": the look to put on a ped of the character's model in place of
     /// `appearance`: the look picked, unless what is asked for is that look, one of the
     /// character's own ordinary looks (the game's own ped of that character keeps its looks),
@@ -900,6 +1033,19 @@ impl Lead {
             self.other_number.load(Relaxed)
         ));
     }
+    /// "Body: Lucia's": the picked look's files asked for Lucia's model, once a session.
+    fn lucia_files(&self) {
+        if self.body_asked.swap(true, Relaxed) {
+            return;
+        }
+        ask_files(LEADS[0].number.load(Relaxed) as u32, self.files_look());
+        say(format_args!(
+            "{} wears: body: Lucia's (experimental): the look's files were asked for, for Lucia's model {}",
+            self.name,
+            LEADS[0].number.load(Relaxed)
+        ));
+    }
+
     /// "Swap places" (alpha 1.3): whether peds of the character this lead plays as are to be
     /// shown as the lead. No side effects: the character is taken elsewhere. Seen working on
     /// 2026-12-06 for Vicki (chapter 2) and Mandy (chapter 1), also while Jason was played:
@@ -948,6 +1094,65 @@ impl Lead {
         }
     }
 
+    /// The character's whole default body (look 0's pieces), read again if the take came before
+    /// the look's files were loaded and got none (seen 2026-12-13: Vicki, kind 0xff030404, 0).
+    fn default_body(&self) -> Option<Pieces> {
+        if let Ok(d) = self.default_pieces.lock() {
+            if !d.is_empty() {
+                return Some(d.clone());
+            }
+        }
+        let number = self.other_number.load(Relaxed) as u32;
+        let (zero, _) = look_of(number, 0)?;
+        let p = look_pieces(zero.as_ptr() as u64)?;
+        if p.is_empty() {
+            return None;
+        }
+        if let Ok(mut d) = self.default_pieces.lock() {
+            *d = p.clone();
+        }
+        Some(p)
+    }
+
+    /// The body the lead's ped renders right now, read with the game's own fill-a-state-from-a-ped
+    /// routine into a state of ours and given back. Some characters' look 0 never composes
+    /// (Vicki, kind 0xff030404, 0 pieces), so the look's data cannot always name the body; the
+    /// ped can. `None`: the player's ped is not this lead's, or the fill faulted.
+    fn ped_body(&self) -> Option<Pieces> {
+        let ped = local_player();
+        let model = mem::u64(ped as usize + 0x20)?;
+        let mine = model == self.record.load(Relaxed) as u64
+            || self.body_lucia() && model == LEADS[0].record.load(Relaxed) as u64
+            || self.body_theirs() && model == self.other_record.load(Relaxed) as u64;
+        if ped == 0 || !mine {
+            return None;
+        }
+        let c = composer();
+        let (mut state, mut reused) = (0u32, 0u8);
+        gcall(c.alloc as usize, [&mut state as *mut u32 as u64, &mut reused as *mut u8 as u64, 1, 0, 0, 0], "the composer's allocator")?;
+        let filled = gcall(at(0x01ad_8e10), [ped, u64::from(state), 0, 0, 0, 0], "fill a state from a ped (body)");
+        let pieces = if filled.is_some() { items_of_state(state) } else { Vec::new() };
+        let _ = gcall(c.release as usize, [u64::from(state), 0, 0, 0, 0, 0], "the composer's release");
+        if pieces.is_empty() { None } else { Some(pieces) }
+    }
+
+    /// Whether the outfit holds most of the body the game composes from: the default look's
+    /// pieces (the character's, or the lead's own when they wear themselves). A revealing worn
+    /// look lists only part of that body, so the worn-look fraction alone would call such an
+    /// outfit bodiless (seen 2026-12-13: Kat's look 2, 13 of 28, every wardrobe outfit replaced).
+    fn has_default_body(&self, pieces: Option<&Pieces>) -> bool {
+        let Some(pieces) = pieces else { return false };
+        let full = if settings::character(self.index).key == 0 {
+            look_pieces(self.own_look.load(Relaxed) as u64)
+        } else {
+            self.default_body()
+        };
+        match full {
+            Some(d) => !d.is_empty() && d.iter().filter(|p| pieces.contains(p)).count() * 3 >= d.len() * 2,
+            None => false,
+        }
+    }
+
     /// Reads the pieces of the look the lead now wears, for the guard, and writes them down.
     fn note_pieces(&self, look: usize, _who: &str) {
         let pieces = look_pieces(look as u64).unwrap_or_default();
@@ -957,7 +1162,12 @@ impl Lead {
     }
 }
 /// The lead whose model record is `record`, if the game's map has that lead yet.
-fn lead_of_record(record: u64) -> Option<&'static Lead> {
+fn lead_of_record(record: u64, ped: u64) -> Option<&'static Lead> {
+    // "Body: Lucia's": Jason's ped carries Lucia's record. The player's ped is Jason's; any
+    // other ped of that record is Lucia herself.
+    if record != 0 && record == LEADS[0].record.load(Relaxed) as u64 && LEADS[1].body_lucia() && ped != 0 && ped == local_player() {
+        return Some(&LEADS[1]);
+    }
     LEADS.iter().find(|l| l.known() && l.record.load(Relaxed) as u64 == record)
 }
 
@@ -1025,35 +1235,33 @@ fn look_pieces(asked: u64) -> Option<Pieces> {
             return pieces.clone();
         }
     }
-    type Alloc = unsafe extern "C" fn(*mut u32, *mut u8, u8);
-    type OnState = unsafe extern "C" fn(u32);
-    type AddLook = unsafe extern "C" fn(u32, *const u8, u8, u32) -> u8;
-    type Get = unsafe extern "C" fn(u32) -> u64;
-    type Lock = unsafe extern "C" fn(usize);
-    // SAFETY: the game's routines (see playermodel.rs), with the arguments read for them.
-    let (alloc, release, clear, add_look, get, lock, unlock): (Alloc, OnState, OnState, AddLook, Get, Lock, Lock) = unsafe {
-        (
-            std::mem::transmute(at(0x01ad_8d40)),
-            std::mem::transmute(at(0x01ad_8a70)),
-            std::mem::transmute(at(0x0277_50b0)),
-            std::mem::transmute(at(0x0277_5560)),
-            std::mem::transmute(at(0x0277_2490)),
-            std::mem::transmute(at(0x0000_4b40)),
-            std::mem::transmute(at(0x04d9_dab0)),
-        )
-    };
+    // The game's composer routines (see playermodel.rs), called through the crash guard with
+    // the arguments read for them.
+    let (alloc, release, clear, add_look, get, lock, unlock) = (
+        at(0x01ad_8d40),
+        at(0x01ad_8a70),
+        at(0x0277_50b0),
+        at(0x0277_5560),
+        at(0x0277_2490),
+        at(0x0000_4b40),
+        at(0x04d9_dab0),
+    );
     let the_lock = at(0x0789_5ab8);
     let (mut state, mut reused) = (0u32, 0u8);
     let mut pieces: Option<Pieces> = None;
-    // SAFETY: on the game's own thread, at a request to dress a lead; the lock is taken and
-    // left as the game's composing routine does, and the state is ours until given back.
-    unsafe {
-        lock(the_lock);
-        alloc(&mut state, &mut reused, 1);
-        if state != 0 && state != u32::MAX {
-            clear(state);
-            add_look(state, asked as *const u8, 0, 0);
-            let entry = get(state) as usize;
+    // On the game's own thread, at a request to dress a lead; the lock is taken and left as
+    // the game's composing routine does, and the state is ours until given back. On a fault
+    // inside a call the state is given back and the lock left, so the game goes on.
+    {
+        let locked = gcall(lock, [the_lock as u64, 0, 0, 0, 0, 0], "the composer lock").is_some();
+        if locked
+            && gcall(alloc, [&mut state as *mut u32 as u64, &mut reused as *mut u8 as u64, 1, 0, 0, 0], "the composer's allocator").is_some()
+            && state != 0
+            && state != u32::MAX
+        {
+            let ok = gcall(clear, [u64::from(state), 0, 0, 0, 0, 0], "the composer's clear").is_some()
+                && gcall(add_look, [u64::from(state), asked, 0, 0, 0, 0], "the composer's add-look").is_some();
+            let entry = if ok { gcall(get, [u64::from(state), 0, 0, 0, 0, 0], "the composer's entry reader").unwrap_or(0) as usize } else { 0 };
             if entry >= 0x1_0000 {
                 if let (Some(count), Some(pairs)) = (mem::u32(entry + 0x4c).filter(|n| *n <= 128), mem::u64(entry + 0x50)) {
                     pieces = (0..count as usize)
@@ -1061,10 +1269,12 @@ fn look_pieces(asked: u64) -> Option<Pieces> {
                         .collect();
                 }
             }
-            clear(state);
-            release(state);
+            let _ = gcall(clear, [u64::from(state), 0, 0, 0, 0, 0], "the composer's clear");
+            let _ = gcall(release, [u64::from(state), 0, 0, 0, 0, 0], "the composer's release");
         }
-        unlock(the_lock);
+        if locked {
+            let _ = gcall(unlock, [the_lock as u64, 0, 0, 0, 0, 0], "the composer unlock");
+        }
     }
     say(format_args!(
         "pieces of look id {id:#010x} filed {filed:#010x} kind {:#010x}: {}",
@@ -1149,6 +1359,8 @@ fn ready_early() {
     }
     for lead in &LEADS {
         let key = settings::character(lead.index).key;
+        // Themselves with a look picked: their own model is readied the same way.
+        let key = if key == 0 { if settings::look(lead.index) == 0 { 0 } else { lead.key } } else { key };
         // Only once both models are in the game's map: `take` gives a character up for good
         // when it is not found.
         if key != 0 && lead.other.load(Relaxed) != key && lead.known() && lookup(key).is_some() {
@@ -1166,7 +1378,7 @@ unsafe extern "C" fn outfit_entered(regs: *mut Regs) {
     }
     ready_early();
     let record = mem::u64(regs.rcx as usize + 0x20);
-    let Some(lead) = record.and_then(lead_of_record) else {
+    let Some(lead) = record.and_then(|r| lead_of_record(r, regs.rcx)) else {
         // "Body: theirs": a ped of the character's own model, which the lead is built from.
         if let Some(lead) = record.and_then(|r| LEADS.iter().find(|l| l.body_theirs() && r != 0 && l.other_record.load(Relaxed) as u64 == r)) {
             if let Some(look) = lead.body_worn(regs.rdx) {
@@ -1297,8 +1509,6 @@ static NEUTRAL: [std::sync::atomic::AtomicU32; 2] = [std::sync::atomic::AtomicU3
 static KEPT_OUT_SAID: AtomicU64 = AtomicU64::new(0);
 /// Lines written this session, and how often each caller added a piece.
 static ADDED: Mutex<(u32, Vec<(u64, u32)>)> = Mutex::new((0, Vec::new()));
-/// How many times this session the surroundings of the marker piece's source were written.
-static FOLLOWED: AtomicU64 = AtomicU64::new(0);
 
 unsafe extern "C" fn piece_added(regs: *mut Regs) {
     let regs = unsafe { &mut *regs };
@@ -1344,30 +1554,6 @@ unsafe extern "C" fn piece_added(regs: *mut Regs) {
             "watch: a script adds the piece {:08x}:{:08x} to state {:#x} (through game+{from:#x}; r8 {}, r9 {}; read from {:#x})",
             piece.0, piece.1, regs.rdx as u32, regs.r8 as u8, regs.r9 as u8, regs.rcx
         ));
-        // Test 10: where the script read the piece from. For the first piece of the outfit saved
-        // as Vicki in look 14 (5981b546), the words around that address are written: if the
-        // script hands over its own record, this is the saved list or one step from it. Three
-        // times a session at most; a row that cannot be read is left out.
-        if piece.0 == 0x5981_b546 && FOLLOWED.fetch_add(1, Relaxed) < 3 {
-            let place = regs.rcx as usize;
-            say(format_args!("research: the script's 5981b546 was read from {place:#x}; the words around, from -0x200 to +0x400:"));
-            for row in 0..0x18 {
-                let at = place.wrapping_sub(0x200) + row * 0x40;
-                let mut bytes = [0u8; 0x40];
-                if mem::bytes(at, &mut bytes) {
-                    let mut text = String::new();
-                    for w in bytes.chunks_exact(4) {
-                        let v = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
-                        if v == 0 {
-                            text.push_str(" .");
-                        } else {
-                            text.push_str(&format!(" {v:x}"));
-                        }
-                    }
-                    say(format_args!("research:   {:+#06x}:{text}", at as i64 - place as i64));
-                }
-            }
-        }
     } else if matches!(times, 1 | 100 | 10_000) {
         drop(added);
         let who = if from < 0x1000_0000 { format!("game+{from:#x}") } else { "the mod itself".to_string() };
@@ -1413,12 +1599,14 @@ unsafe extern "C" fn state_finished(regs: *mut Regs) {
     let regs = unsafe { &*regs };
     let handle = regs.rcx as u32;
     let c = composer();
-    // SAFETY: the game's own getter for a state's entry, under the game's lock for its composer.
-    let entry = unsafe {
-        (c.lock)(c.the_lock);
-        let entry = (c.entry_of)(handle) as usize;
-        (c.unlock)(c.the_lock);
+    // The game's own getter for a state's entry, under the game's lock for its composer,
+    // through the crash guard.
+    let entry = if gcall(c.lock as usize, [c.the_lock as u64, 0, 0, 0, 0, 0], "the composer lock").is_some() {
+        let entry = gcall(c.entry_of as usize, [u64::from(handle), 0, 0, 0, 0, 0], "the composer's entry reader").unwrap_or(0) as usize;
+        let _ = gcall(c.unlock as usize, [c.the_lock as u64, 0, 0, 0, 0, 0], "the composer unlock");
         entry
+    } else {
+        0
     };
     if entry < 0x1_0000 {
         return;
@@ -1493,24 +1681,32 @@ const TEST_20: bool = false;
 static GAME_VIEW: Mutex<[Option<(Pieces, Pieces)>; 2]> = Mutex::new([None, None]);
 /// The base (body) pieces a state was put together from, by the new state's handle.
 static COMPOSED_FROM: Mutex<Vec<(u32, Pieces)>> = Mutex::new(Vec::new());
+/// The base state a new state was put together from, by the new state's handle: when the game
+/// dresses a lead from it, the lead's wardrobe base is known (`Lead::base_id`).
+static BASE_OF: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
 /// Per lead: the body's pieces of the state the game is about to dress them from.
 static PENDING_BODY: Mutex<[Option<Pieces>; 2]> = Mutex::new([None, None]);
 /// A fill of a state from a ped that has begun: (OS thread, ped, state, mode).
 static FILLS: Mutex<Vec<(u32, u64, u32, u8)>> = Mutex::new(Vec::new());
 static VIEW_SAID: AtomicU64 = AtomicU64::new(0);
 /// The fill routine's way out: its pops before the `ret` (the result is in `al` by then).
+/// Kept as alpha 2.1 has them: the hook on the way out is not placed (`TEST_20` is off).
+#[allow(dead_code)]
 const FILL_EXIT: usize = 0x01ad_9133;
+#[allow(dead_code)]
 const FILL_EXIT_BYTES: [u8; 6] = [0x5B, 0x5D, 0x5F, 0x5E, 0x41, 0x5C];
 
 /// The pieces of the state `handle` as it stands (none when it names no state).
 fn items_of_state(handle: u32) -> Pieces {
     let c = composer();
-    // SAFETY: the game's own getter for a state's entry, under the game's lock for its composer.
-    let entry = unsafe {
-        (c.lock)(c.the_lock);
-        let entry = (c.entry_of)(handle) as usize;
-        (c.unlock)(c.the_lock);
+    // The game's own getter for a state's entry, under the game's lock for its composer,
+    // through the crash guard.
+    let entry = if gcall(c.lock as usize, [c.the_lock as u64, 0, 0, 0, 0, 0], "the composer lock").is_some() {
+        let entry = gcall(c.entry_of as usize, [u64::from(handle), 0, 0, 0, 0, 0], "the composer's entry reader").unwrap_or(0) as usize;
+        let _ = gcall(c.unlock as usize, [c.the_lock as u64, 0, 0, 0, 0, 0], "the composer unlock");
         entry
+    } else {
+        0
     };
     if entry < 0x1_0000 { Vec::new() } else { state_items(entry) }
 }
@@ -1551,6 +1747,9 @@ fn game_view_at_dress(lead: &Lead, appearance: u64) {
 }
 
 /// From the watch's hook at the entry of "fill a state from a ped": kept for the way out.
+/// Called by `watch::routine_entered`; the watch's hooks are not placed in this build (as in
+/// alpha 2.1), so the call chain stands unused.
+#[allow(dead_code)]
 pub fn fill_entered(ped: u64, state: u32, mode: u8) {
     // SAFETY: no arguments.
     let me = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
@@ -1564,7 +1763,9 @@ pub fn fill_entered(ped: u64, state: u32, mode: u8) {
 
 /// At the way out of "fill a state from a ped": for a lead who wears a character with the
 /// wardrobe OFF, the state is given what the game last put on the lead, in place of what the
-/// mod draws (mode 0: the body's pieces, 1: the clothes, 2: both).
+/// mod draws (mode 0: the body's pieces, 1: the clothes, 2: both). Kept as alpha 2.1 has it:
+/// the hook at `FILL_EXIT` is not placed (`TEST_20` is off).
+#[allow(dead_code)]
 unsafe extern "C" fn fill_left(regs: *mut Regs) {
     let regs = unsafe { &*regs };
     // SAFETY: no arguments.
@@ -1575,7 +1776,7 @@ unsafe extern "C" fn fill_left(regs: *mut Regs) {
     if !TEST_20 || regs.rax & 0xff == 0 || ped < 0x1_0000 || settings::restore() {
         return;
     }
-    let Some(lead) = mem::u64(ped as usize + 0x20).and_then(lead_of_record) else { return };
+    let Some(lead) = mem::u64(ped as usize + 0x20).and_then(|r| lead_of_record(r, ped)) else { return };
     if !lead.known() || !lead.wearing() || settings::wardrobe(lead.index) != Wardrobe::Off {
         return;
     }
@@ -1590,13 +1791,14 @@ unsafe extern "C" fn fill_left(regs: *mut Regs) {
         return;
     }
     let c = composer();
-    // SAFETY: the game's own routines to empty a state and to add a piece to it; the state is
-    // one the game has just emptied and filled itself, so it is open for both.
-    unsafe {
-        (c.clear)(state);
+    // The game's own routines to empty a state and to add a piece to it, through the crash
+    // guard; the state is one the game has just emptied and filled itself, so it is open for
+    // both.
+    {
+        let _ = gcall(c.clear as usize, [u64::from(state), 0, 0, 0, 0, 0], "the composer's clear");
         for piece in &want {
             let pair = [piece.0, piece.1];
-            (c.add)(pair.as_ptr(), state, 0, 0);
+            let _ = gcall(c.add as usize, [pair.as_ptr() as u64, u64::from(state), 0, 0, 0, 0], "the composer's add");
         }
     }
     let n = VIEW_SAID.fetch_add(1, Relaxed);
@@ -1622,12 +1824,14 @@ fn fit_states(new: u32, ret: u64, ids: &[u32], what: &str) {
     }
     let c = composer();
     let items_of = |id: u32| -> Pieces {
-        // SAFETY: the game's own getter for a state's entry, under the game's lock for its composer.
-        let entry = unsafe {
-            (c.lock)(c.the_lock);
-            let entry = (c.entry_of)(id) as usize;
-            (c.unlock)(c.the_lock);
+        // The game's own getter for a state's entry, under the game's lock for its composer,
+        // through the crash guard.
+        let entry = if gcall(c.lock as usize, [c.the_lock as u64, 0, 0, 0, 0, 0], "the composer lock").is_some() {
+            let entry = gcall(c.entry_of as usize, [u64::from(id), 0, 0, 0, 0, 0], "the composer's entry reader").unwrap_or(0) as usize;
+            let _ = gcall(c.unlock as usize, [c.the_lock as u64, 0, 0, 0, 0, 0], "the composer unlock");
             entry
+        } else {
+            0
         };
         if entry < 0x1_0000 { Vec::new() } else { state_items(entry) }
     };
@@ -1658,6 +1862,65 @@ fn fit_states(new: u32, ret: u64, ids: &[u32], what: &str) {
     if TEST_20 {
         // The states are left as the game has them (tests 12 to 18 rewrote them here).
         return;
+    }
+    if let Ok(mut m) = BASE_OF.lock() {
+        m.retain(|f| f.0 != new);
+        m.push((new, ids[0]));
+        if m.len() > 64 {
+            m.remove(0);
+        }
+    }
+    // The wardrobe ON: the game's base is the whole body the ped renders, cached per lead and
+    // never refreshed when the mod swaps characters. After a swap it still holds the previous
+    // character's body, whose files may even be unloaded: the composed outfit then shows that
+    // head, or nothing at all under the clothes, or the guard calls it bodiless and replaces
+    // every wardrobe outfit (seen 2026-12-13: Mandy's body under Vicki's and Kat's clothes; a
+    // Vicki-era base left the ped invisible as Mandy). Give the base the body the ped renders
+    // now (read from the ped itself; the character's default look as fallback), so the
+    // character's own body renders under the wardrobe's clothes; the overlays are kept.
+    for lead in &LEADS {
+        if !lead.known() || !lead.wearing() || settings::wardrobe(lead.index) == Wardrobe::Off || lead.body_theirs() {
+            continue;
+        }
+        let Some(want) = lead.ped_body().or_else(|| lead.default_body()) else { continue };
+        let held = base.iter().filter(|p| want.contains(p)).count();
+        let foreign = base.iter().filter(|p| !want.contains(p)).count();
+        // The base must hold every piece of the current character's default body: two characters
+        // of the same sex share most of it, so a fraction alone would pass the previous
+        // character's base (seen 2026-12-13: A's body under B's wardrobe clothes).
+        if held == want.len() && foreign * 3 <= base.len() {
+            // The base is this lead's current body: remember it for the next swap.
+            lead.base_id.store(ids[0] as usize, Relaxed);
+            continue;
+        }
+        // Only a base known to be this lead's: the other lead's base (Lucia's 0x10025 while
+        // Jason wears someone) must never be rewritten, or the story's outfit on that lead
+        // fights the rewrite (seen 2026-12-13: flicker after a checkpoint restart).
+        if lead.base_id.load(Relaxed) != ids[0] as usize {
+            continue;
+        }
+        if LEADS.iter().any(|l| l.index != lead.index && l.base_id.load(Relaxed) == ids[0] as usize) {
+            continue;
+        }
+        let _ = gcall(c.clear as usize, [u64::from(ids[0]), 0, 0, 0, 0, 0], "the composer's clear");
+        for piece in &want {
+            let pair = [piece.0, piece.1];
+            let _ = gcall(c.add as usize, [pair.as_ptr() as u64, u64::from(ids[0]), 0, 0, 0, 0], "the composer's add");
+        }
+        let now = items_of(ids[0]);
+        if said {
+            say(format_args!(
+                "{}: the wardrobe is ON but the base {:#x} held another body ({} of its {} pieces are the ped's body, {} foreign): given the ped's {} body pieces, {} now; the overlays are kept",
+                lead.name,
+                ids[0],
+                held,
+                base.len(),
+                foreign,
+                want.len(),
+                now.len()
+            ));
+        }
+        break;
     }
     // Where the worn look's pieces go that the base lacks: the first state laid over it, or
     // the base itself when it is the only one.
@@ -1691,24 +1954,24 @@ fn fit_states(new: u32, ret: u64, ids: &[u32], what: &str) {
         NEUTRAL[0].store(worn[0].0, Relaxed);
         NEUTRAL[1].store(worn[0].1, Relaxed);
         KEPT_STATE.store(u64::from(new) | ((lead.index as u64 + 1) << 32), Relaxed);
-        // SAFETY: the game's own routines to empty a state and to add a piece to it, as the
-        // base skin uses them; each takes the composer's lock itself. A state already composed
-        // is left as it is by both (seen in the counts written below).
-        let base_now = unsafe {
+        // The game's own routines to empty a state and to add a piece to it, as the
+        // base skin uses them, through the crash guard; each takes the composer's lock itself.
+        // A state already composed is left as it is by both (seen in the counts written below).
+        let base_now = {
             if stale {
-                (c.clear)(ids[0]);
+                let _ = gcall(c.clear as usize, [u64::from(ids[0]), 0, 0, 0, 0, 0], "the composer's clear");
                 for piece in &worn {
                     let pair = [piece.0, piece.1];
-                    (c.add)(pair.as_ptr(), ids[0], 0, 0);
+                    let _ = gcall(c.add as usize, [pair.as_ptr() as u64, u64::from(ids[0]), 0, 0, 0, 0], "the composer's add");
                 }
             }
             for id in &ids[1..] {
-                (c.clear)(*id);
+                let _ = gcall(c.clear as usize, [u64::from(*id), 0, 0, 0, 0, 0], "the composer's clear");
             }
             let base_now = items_of(ids[0]);
             for piece in worn.iter().filter(|p| !base_now.contains(p)) {
                 let pair = [piece.0, piece.1];
-                (c.add)(pair.as_ptr(), over, 0, 0);
+                let _ = gcall(c.add as usize, [pair.as_ptr() as u64, u64::from(over), 0, 0, 0, 0], "the composer's add");
             }
             base_now
         };
@@ -1741,10 +2004,15 @@ unsafe extern "C" fn state_put_on(regs: *mut Regs) {
     if regs.rcx < 0x1_0000 {
         return;
     }
-    let Some(lead) = mem::u64(regs.rcx as usize + 0x20).and_then(lead_of_record) else {
+    let Some(lead) = mem::u64(regs.rcx as usize + 0x20).and_then(|r| lead_of_record(r, regs.rcx)) else {
         return;
     };
     game_view_pending(lead, regs.rdx as u32);
+    if let Ok(mut m) = BASE_OF.lock() {
+        if let Some(i) = m.iter().position(|f| f.0 == regs.rdx as u32) {
+            lead.base_id.store(m.remove(i).1 as usize, Relaxed);
+        }
+    }
     if FROM_STATE_SAID.load(Relaxed) >= 200 {
         return;
     }
@@ -1766,7 +2034,7 @@ unsafe extern "C" fn dress_called(regs: *mut Regs) {
     if regs.rcx < 0x1_0000 {
         return;
     }
-    let Some(lead) = mem::u64(regs.rcx as usize + 0x20).and_then(lead_of_record) else {
+    let Some(lead) = mem::u64(regs.rcx as usize + 0x20).and_then(|r| lead_of_record(r, regs.rcx)) else {
         return;
     };
     watch(lead, regs);
@@ -1915,16 +2183,6 @@ fn body_lend(lead: &Lead) {
         2 => (their_brawl, "the character's own"),
         _ => (own_brawl, "the lead's own"),
     };
-    // RESEARCH (test 23): where the lead's record and the character's differ, before anything
-    // is written: the words an ordinary character's model does not share with a lead's.
-    let differ: Vec<String> = (0..0x2a0)
-        .step_by(4)
-        .filter_map(|off| {
-            let (a, b) = (mem::u32(own + off)?, mem::u32(other + off)?);
-            (a != b).then(|| format!("+{off:#x} {a:08x}/{b:08x}"))
-        })
-        .collect();
-    let _ = differ;
     let done = mem::write_u32(other + RECORD_IDENTITY, own_identity) && mem::write_u32(other + RECORD_BRAWL, brawl);
     say(format_args!(
         "{}: body: theirs: the character's record gets the lead's identity {own_identity:08x} (was {their_identity:08x}) and the moves {brawl:08x}, {whose} (was {their_brawl:08x}; the lead's own {own_brawl:08x}): {}",
@@ -2006,9 +2264,49 @@ fn own_moves(lead: &Lead, active: bool) {
         }
         return;
     }
+    // Already lent and still in place: the every-frame call writes nothing.
+    if kept[lead.index] == Some(mine) && mem::u32(own + RECORD_BRAWL) == Some(want) {
+        return;
+    }
     kept[lead.index] = Some(mine);
     if mem::write_u32(own + RECORD_BRAWL, want) {
         say(format_args!("{}: moves: {want:08x} on their own body (their own {mine:08x})", lead.name));
+    }
+}
+
+static LUCIA_MOVES: Mutex<Option<u32>> = Mutex::new(None);
+
+/// "Body: Lucia's": the brawl word on Lucia's record while Jason wears her body. Her identity
+/// is never touched, so the voice stays Lucia's. 0 Jason's own moves, 1 Lucia's, 2 the character's.
+fn lucia_moves(lead: &Lead, active: bool) {
+    let rec = LEADS[0].record.load(Relaxed);
+    if rec < 0x1_0000 {
+        return;
+    }
+    let Ok(mut kept) = LUCIA_MOVES.lock() else { return };
+    let Some(mine) = kept.or_else(|| mem::u32(rec + RECORD_BRAWL)) else { return };
+    let want = if !active {
+        mine
+    } else {
+        match settings::moves(lead.index) {
+            2 => Some(lead.other_record.load(Relaxed)).filter(|r| *r >= 0x1_0000 && settings::character(lead.index).key != 0).and_then(|r| mem::u32(r + RECORD_BRAWL)).unwrap_or(mine),
+            1 => mine,
+            _ => Some(LEADS[1].record.load(Relaxed)).filter(|r| *r >= 0x1_0000).and_then(|r| mem::u32(r + RECORD_BRAWL)).unwrap_or(mine),
+        }
+    };
+    if want == mine {
+        if kept.take().is_some() {
+            mem::write_u32(rec + RECORD_BRAWL, mine);
+            say(format_args!("Lucia's record: moves: her own again (Jason's body lent)"));
+        }
+        return;
+    }
+    if *kept == Some(mine) && mem::u32(rec + RECORD_BRAWL) == Some(want) {
+        return;
+    }
+    *kept = Some(mine);
+    if mem::write_u32(rec + RECORD_BRAWL, want) {
+        say(format_args!("Lucia's record: moves: {want:08x} while Jason wears her body (her own {mine:08x})"));
     }
 }
 
@@ -2017,7 +2315,21 @@ unsafe extern "C" fn build_entered(regs: *mut Regs) {
     let regs = unsafe { &mut *regs };
     ready_early();
     let number = (regs.rcx as u32 & NO_MODEL) as usize;
-    let Some(lead) = LEADS.iter().find(|l| l.known() && l.number.load(Relaxed) == number) else {
+    // Two leads can share a model number ("Body: Lucia's"): the look the game asks for names
+    // which lead's ped is being built (their own default look).
+    let asked_id = mem::u32(regs.rdx as usize).unwrap_or(0);
+    let mut match_lead = None;
+    for l in LEADS.iter().filter(|l| l.known() && l.number.load(Relaxed) == number) {
+        let own_id = mem::u32(l.own_look.load(Relaxed) as usize).unwrap_or(0);
+        if own_id != 0 && own_id == asked_id {
+            match_lead = Some(l);
+            break;
+        }
+        if match_lead.is_none() {
+            match_lead = Some(l);
+        }
+    }
+    let Some(lead) = match_lead else {
         // "Swap places": a ped of the character a lead plays as.
         if let Some(lead) = LEADS.iter().find(|l| l.played() && number != NO_MODEL as usize && l.other_number.load(Relaxed) == number) {
             swap_in(lead, regs, "built", 0);
@@ -2025,11 +2337,23 @@ unsafe extern "C" fn build_entered(regs: *mut Regs) {
         return;
     };
     let wearing = lead.wearing();
-    if !(wearing && lead.body_theirs()) {
+    if !(wearing && (lead.body_theirs() || lead.body_lucia())) {
         // Built as themselves, or in a look on their own model: nothing of theirs stays lent.
         body_give_back(Some(lead.index), false);
     }
-    own_moves(lead, !(wearing && lead.body_theirs()) && !settings::restore());
+    own_moves(lead, !(wearing && (lead.body_theirs() || lead.body_lucia())) && !settings::restore());
+    lucia_moves(lead, wearing && lead.body_lucia());
+    if wearing && lead.body_lucia() {
+        // "Body: Lucia's": Lucia's model in the look picked; her identity (and voice) stays.
+        lead.lucia_files();
+        wears_said(lead, "body: Lucia's (experimental): built from Lucia's model in the look picked, Lucia's voice", regs.rdx, 0, regs.ret);
+        regs.rcx = (regs.rcx & !u64::from(NO_MODEL)) | LEADS[0].number.load(Relaxed) as u64;
+        let look = lead.look.load(Relaxed) as u64;
+        if look != 0 {
+            regs.rdx = look;
+        }
+        return;
+    }
     if wearing && lead.body_theirs() {
         // "Body: theirs": the model's number is the character's, the look the one picked.
         let (other, look) = (lead.other_number.load(Relaxed) as u64, lead.look.load(Relaxed) as u64);
@@ -2054,11 +2378,10 @@ unsafe extern "C" fn create_entered(_regs: *mut Regs) {
     if IN_TICK.load(Relaxed) {
         return;
     }
-    // Research: the watch on add-a-piece writes its lines anew in each session.
+    // The watch on add-a-piece writes its lines anew in each session.
     if let Ok(mut added) = ADDED.lock() {
         added.0 = 0;
     }
-    FOLLOWED.store(0, Relaxed);
     FINISHES_SAID.store(0, Relaxed);
     FROM_STATE_SAID.store(0, Relaxed);
     MERGES_SAID.store(0, Relaxed);
@@ -2073,6 +2396,9 @@ unsafe extern "C" fn create_entered(_regs: *mut Regs) {
     }
     if let Ok(mut from) = COMPOSED_FROM.lock() {
         from.clear();
+    }
+    if let Ok(mut m) = BASE_OF.lock() {
+        m.clear();
     }
     VIEW_SAID.store(0, Relaxed);
     for lead in &LEADS {
@@ -2089,6 +2415,7 @@ unsafe extern "C" fn create_entered(_regs: *mut Regs) {
             say(format_args!("{} is themselves again: a session starts: their own look's files are asked for", lead.name));
         }
         lead.loaded.store(false, Relaxed);
+        lead.base_id.store(0, Relaxed);
         // The base skin's look went with the session before: made again at the first request.
         lead.skin_made.store(false, Relaxed);
         lead.skin_stale.store(true, Relaxed);
@@ -2097,6 +2424,8 @@ unsafe extern "C" fn create_entered(_regs: *mut Regs) {
         lead.body_asked.store(false, Relaxed);
         if lead.body_theirs() {
             lead.body_files();
+        } else if lead.body_lucia() {
+            lead.lucia_files();
         }
         if lead.played() {
             lead.stand_in_files();
@@ -2123,6 +2452,10 @@ unsafe extern "C" fn tick(_regs: *mut Regs) {
         return;
     }
     for lead in &LEADS {
+        // Moves without a load: the brawl word is lent on the lead's own body as soon as the
+        // menu changes it (with Body: Theirs the character's own moves come at the build).
+        own_moves(lead, !settings::restore() && !settings::body_theirs(lead.index) && !lead.body_lucia());
+        lucia_moves(lead, lead.body_lucia() && !settings::restore());
         // The base skin, made a moment ago and not taken in that frame: asked again, every
         // tenth frame, until it is taken or the count runs out.
         let left = lead.skin_retry.load(Relaxed);
@@ -2133,7 +2466,7 @@ unsafe extern "C" fn tick(_regs: *mut Regs) {
             }
         }
         let key = settings::character(lead.index).key;
-        let now = (key, settings::look(lead.index), settings::restore() || key == 0);
+        let now = (key, settings::look(lead.index), settings::restore() || (key == 0 && settings::look(lead.index) == 0));
         let before = {
             let Ok(mut seen) = lead.seen.lock() else { continue };
             seen.replace(now)
@@ -2142,6 +2475,33 @@ unsafe extern "C" fn tick(_regs: *mut Regs) {
         let Some(before) = before else { continue };
         if before == now {
             continue;
+        }
+        // Another character with Body: Theirs would need a load (the ped is the character's
+        // model). Give the body back so swaps stay live; if the ped is still the character's
+        // from an earlier load, this one swap shows at the next load.
+        if now.0 != before.0 && settings::body_theirs(lead.index) {
+            settings::set_body(lead.index, 0);
+            let player = local_player();
+            let model = mem::u64(player as usize + 0x20);
+            let still_theirs = player != 0
+                && model == Some(lead.other_record.load(Relaxed) as u64)
+                && model != Some(lead.record.load(Relaxed) as u64);
+            say(format_args!(
+                "{}: body given back to their own on the character change ({})",
+                lead.name,
+                if still_theirs { "the ped is still the character's: this swap shows at the next load" } else { "live" }
+            ));
+            if still_theirs {
+                crate::ui::toast_change(lead.index, "body back to own; this swap after a load", "Body 已切回自己的；本次讀檔後生效");
+            } else {
+                crate::ui::toast_change(lead.index, "body back to own; live", "Body 已切回自己的；實時生效");
+            }
+        }
+        // A new character starts with the wardrobe ON: the game's own clothes go on them (the
+        // user, 2026-12-13).
+        if now.0 != before.0 && settings::wardrobe(lead.index) != Wardrobe::On {
+            settings::set_wardrobe(lead.index, Wardrobe::On);
+            say(format_args!("{}: the wardrobe is ON for the new character", lead.name));
         }
         let who = settings::character(lead.index).name;
         if now.2 {
@@ -2160,391 +2520,6 @@ unsafe extern "C" fn tick(_regs: *mut Regs) {
         }
     }
     IN_TICK.store(false, Relaxed);
-}
-
-/// Every committed read-write stretch of the process, handed to `each` in pieces of at most
-/// 1 MiB (the piece's address, its bytes). A stretch that holds one of `not` is left out (our
-/// own buffers, which would otherwise be found holding what was just read).
-fn each_piece(not: &[(usize, usize)], mut each: impl FnMut(usize, &[u8])) -> u64 {
-    use std::ffi::c_void;
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualQuery};
-    let mut chunk = vec![0u8; 1 << 20];
-    let ours = (chunk.as_ptr() as usize, chunk.as_ptr() as usize + chunk.len());
-    let (mut at, mut read) = (0x1_0000usize, 0u64);
-    while at < 0x7fff_ffff_0000 {
-        // SAFETY: a query of our own address space.
-        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        if unsafe { VirtualQuery(at as *const c_void, &mut info, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
-            break;
-        }
-        let (base, size) = (info.BaseAddress as usize, info.RegionSize);
-        if size == 0 {
-            break;
-        }
-        let skip = (base < ours.1 && base + size > ours.0) || not.iter().any(|(lo, hi)| base < *hi && base + size > *lo);
-        if info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE && !skip {
-            let mut off = 0;
-            while off < size {
-                let n = (size - off).min(chunk.len());
-                if mem::bytes(base + off, &mut chunk[..n]) {
-                    read += n as u64;
-                    each(base + off, &chunk[..n]);
-                }
-                off += n;
-            }
-        }
-        at = base.saturating_add(size);
-    }
-    read
-}
-
-/// RESEARCH (test 23), on F6, from the mod's own thread (it takes up to a minute and runs no
-/// game routine): where the two leads' moves values (the word at `+0x25c` of each lead's model
-/// record) stand in the game's memory, each place with the words around it. One of the places
-/// should be the game's own table of fighting styles; Jason's entry and Lucia's side by side
-/// show what a style carries besides the moves (the user saw Jason's health bar come with
-/// Jason's moves, 2026-12-08).
-/// RESEARCH (test 27), on F6: what the model record's word at `+0x1c0` points to. Both leads hold
-/// the same pointer there and every ordinary character another one (log of 2026-12-09), and
-/// copying it is what cured the red health bar. Each distinct block is written out word by word
-/// (as hex, and as a number where it reads as a plausible float), with whose record points at it.
-pub fn research_stat_blocks() {
-    let mut owners: Vec<(u64, Vec<String>)> = Vec::new();
-    for lead in &LEADS {
-        for (record, whose) in [(lead.record.load(Relaxed), lead.name.to_string()), (lead.other_record.load(Relaxed), format!("{}'s character", lead.name))] {
-            if record < 0x1_0000 {
-                continue;
-            }
-            // While Body: Theirs has lent the lead's pointer, the character's own is in LENT.
-            let own = LENT.lock().ok().and_then(|l| l.iter().flatten().find(|x| x.record == record).and_then(|x| x.extra.iter().find(|e| e.0 == 0x1c0).map(|e| e.1)));
-            let Some(now) = mem::u64(record + 0x1c0) else { continue };
-            let p = match own {
-                Some(lo) => (now & 0xffff_ffff_0000_0000) | u64::from(lo),
-                None => now,
-            };
-            match owners.iter_mut().find(|o| o.0 == p) {
-                Some(o) => o.1.push(whose),
-                None => owners.push((p, vec![whose])),
-            }
-        }
-    }
-    say(format_args!("research: +0x1c0 blocks: {} different ones", owners.len()));
-    for (p, whose) in &owners {
-        say(format_args!("research: +0x1c0 block {p:#x}, used by {}", whose.join(", ")));
-        if *p < 0x1_0000 {
-            continue;
-        }
-        for row in 0..16usize {
-            let at = *p as usize + row * 0x20;
-            let w: Vec<String> = (0..8)
-                .map(|i| match mem::u32(at + i * 4) {
-                    Some(v) => {
-                        let f = f32::from_bits(v);
-                        if f.is_finite() && f.abs() >= 0.01 && f.abs() <= 100000.0 && v != 0 { format!("{v:08x}({f})") } else { format!("{v:08x}") }
-                    }
-                    None => "?".to_string(),
-                })
-                .collect();
-            say(format_args!("research: +0x1c0 block {p:#x} +{:#05x}: {}", row * 0x20, w.join(" ")));
-        }
-    }
-}
-
-pub fn research_styles() {
-    let started = std::time::Instant::now();
-    let mut wanted: Vec<(u32, &str)> = Vec::new();
-    let mut records: Vec<usize> = Vec::new();
-    for lead in &LEADS {
-        let record = lead.record.load(Relaxed);
-        if record >= 0x1_0000 {
-            records.push(record);
-            if let Some(v) = mem::u32(record + RECORD_BRAWL).filter(|v| *v != 0 && !wanted.iter().any(|w| w.0 == *v)) {
-                wanted.push((v, lead.name));
-            }
-        }
-        let other = lead.other_record.load(Relaxed);
-        if other >= 0x1_0000 {
-            records.push(other);
-        }
-    }
-    if wanted.is_empty() {
-        say(format_args!("research: styles: the leads' records are not known yet (load a save first)"));
-        return;
-    }
-    let mut hits: Vec<(usize, usize)> = Vec::new();
-    let read = each_piece(&[], |address, bytes| {
-        for (i, w) in bytes.chunks_exact(4).enumerate() {
-            let v = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
-            if let Some(which) = wanted.iter().position(|x| x.0 == v) {
-                if hits.len() < 400 {
-                    hits.push((which, address + i * 4));
-                }
-            }
-        }
-    });
-    say(format_args!(
-        "research: styles: {} places hold {} ({} MiB read in {:.1} s)",
-        hits.len(),
-        wanted.iter().map(|w| format!("{}'s moves {:08x}", w.1, w.0)).collect::<Vec<_>>().join(" or "),
-        read >> 20,
-        started.elapsed().as_secs_f32()
-    ));
-    let mut shown = [0usize; 2];
-    for (which, place) in hits {
-        let in_record = records.iter().any(|r| place == r + RECORD_BRAWL);
-        if in_record {
-            say(format_args!("research: styles: {}'s at {place:#x}: a model record's own word", wanted[which].1));
-            continue;
-        }
-        if shown[which.min(1)] >= 14 {
-            continue;
-        }
-        shown[which.min(1)] += 1;
-        let words: Vec<String> = (0..72)
-            .map(|i| match mem::u32(place.wrapping_sub(32) + i * 4) {
-                Some(0) => ".".to_string(),
-                Some(v) => format!("{v:08x}"),
-                None => "?".to_string(),
-            })
-            .collect();
-        say(format_args!("research: styles: {}'s at {place:#x}; the words from 32 bytes before it: {}", wanted[which].1, words.join(" ")));
-    }
-}
-
-/// The words from `before` bytes before `place` to `after` bytes after it, a dot for a zero.
-fn words_around(place: usize, before: usize, after: usize) -> String {
-    let mut text = String::new();
-    let mut at = place.wrapping_sub(before);
-    while at < place + after {
-        if at == place {
-            text.push_str(" |");
-        }
-        match mem::u32(at) {
-            Some(0) => text.push_str(" ."),
-            Some(v) => text.push_str(&format!(" {v:x}")),
-            None => text.push_str(" ?"),
-        }
-        at += 4;
-    }
-    text
-}
-
-/// RESEARCH (test 11, 2026-12-07; reads only, writes to the log): what points to the saved
-/// outfit. Seen in test 8, right after a load and before any wardrobe was opened: the saved
-/// outfits' pieces stand in the game's memory as small arrays of 8-byte pairs, one array after
-/// another (Lucia's outfits and the one saved as Vicki). On F6: (1) every place where the
-/// Vicki outfit's four middle pairs stand in a row; (2) every 8-byte word in memory that points
-/// at such an array (or up to 0x10 before it); (3) what points at those words' surroundings,
-/// and so on, four steps up. A holder inside the game's own image is named by its offset: that
-/// is a fixed place the mod could start from.
-#[allow(dead_code)]
-pub fn research_chase() {
-    const CORE: [u32; 8] = [0x5981_b546, 0x44e2_1c90, 0x222a_479c, 0x9dbb_fb97, 0x11a1_bdcf, 0x44e2_1c90, 0xb987_1841, 0x44e2_1c90];
-    let started = std::time::Instant::now();
-    let base = BASE.load(Relaxed);
-    say(format_args!("research: F6: looking for the saved Vicki outfit's list and for what points to it (four passes over memory, some seconds each)"));
-    let mut arrays: Vec<usize> = Vec::with_capacity(64);
-    let read = each_piece(&[], |at, bytes| {
-        let word = |k: usize| u32::from_le_bytes([bytes[k], bytes[k + 1], bytes[k + 2], bytes[k + 3]]);
-        let mut i = 0;
-        while i + 32 <= bytes.len() {
-            if word(i) == CORE[0] && (1..8).all(|k| word(i + 4 * k) == CORE[k]) && arrays.len() < 64 {
-                arrays.push(at + i);
-            }
-            i += 4;
-        }
-    });
-    say(format_args!("research: the four pairs stand in a row at {} places ({} MiB read)", arrays.len(), read >> 20));
-    // What is looked for in each pass: stretches of addresses, each with what it is.
-    let mut wanted: Vec<(usize, usize, String)> = Vec::with_capacity(64);
-    for place in &arrays {
-        let first = if mem::u32(place.wrapping_sub(8)) == Some(0x5445_1fcd) { place - 8 } else { *place };
-        say(format_args!("research:   list at {first:#x}:{}", words_around(first, 0x20, 0x50)));
-        wanted.push((first.saturating_sub(0x10), first + 1, format!("the list at {first:#x}")));
-    }
-    for pass in 1..=4 {
-        if wanted.is_empty() {
-            break;
-        }
-        let (low, high) = (wanted.iter().map(|w| w.0).min().unwrap_or(0), wanted.iter().map(|w| w.1).max().unwrap_or(0));
-        let mut holders: Vec<(usize, usize, usize)> = Vec::with_capacity(256);
-        let not = [
-            (wanted.as_ptr() as usize, wanted.as_ptr() as usize + wanted.capacity() * std::mem::size_of::<(usize, usize, String)>()),
-            (arrays.as_ptr() as usize, arrays.as_ptr() as usize + arrays.capacity() * 8),
-            (holders.as_ptr() as usize, holders.as_ptr() as usize + holders.capacity() * 24),
-        ];
-        each_piece(&not, |at, bytes| {
-            let mut i = 0;
-            while i + 8 <= bytes.len() {
-                let v = u64::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3], bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7]]) as usize;
-                if v >= low && v < high && holders.len() < 256 {
-                    if let Some(which) = wanted.iter().position(|w| v >= w.0 && v < w.1) {
-                        holders.push((at + i, v, which));
-                    }
-                }
-                i += 8;
-            }
-        });
-        say(format_args!("research: pass {pass}: {} words point at what was looked for", holders.len()));
-        let mut next: Vec<(usize, usize, String)> = Vec::with_capacity(64);
-        for (holder, value, which) in holders.iter().take(24) {
-            let fixed = holder.wrapping_sub(base);
-            let whose = if fixed < 0x1000_0000 { format!("IN THE GAME'S IMAGE at game+{fixed:#x}") } else { format!("at {holder:#x}") };
-            say(format_args!(
-                "research:   {whose} points {:+#x} into {}:{}",
-                *value as i64 - wanted[*which].1 as i64 + 1,
-                wanted[*which].2,
-                words_around(*holder, 0x30, 0x50)
-            ));
-            if fixed >= 0x1000_0000 && next.len() < 24 {
-                next.push((holder.saturating_sub(0x100), holder + 1, format!("the word at {holder:#x} (pass {pass})")));
-            }
-        }
-        wanted = next;
-    }
-    say(format_args!("research: done in {:.1} s", started.elapsed().as_secs_f32()));
-}
-
-/// RESEARCH (test 7, 2026-12-07; reads only, writes to the log): where the scripts keep a saved
-/// outfit. The save file is enciphered on disk; in the running game the scripts' variables are
-/// plain. The outfit the user saved as Vicki in look 14 holds five known pieces (seen added by
-/// the script: 5981b546, 222a479c:9dbbfb97, 11a1bdcf, b9871841, 54451fcd). On F6 every committed
-/// read-write region of the process is searched, at every fourth byte, for 11a1bdcf; where at
-/// least three of the other four stand within 0x200 bytes, the place is written down with the
-/// distance of each from it. Only addresses and distances are written, no contents.
-#[allow(dead_code)]
-pub fn research_scan() {
-    use std::ffi::c_void;
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualQuery};
-    const OTHERS: [u32; 4] = [0xb987_1841, 0x5445_1fcd, 0x5981_b546, 0x222a_479c];
-    const VARIANT: u32 = 0x9dbb_fb97;
-    const PLAIN: u32 = 0x44e2_1c90;
-    const AROUND: usize = 0x200;
-    let started = std::time::Instant::now();
-    say(format_args!("research: F6: searching the game's memory for the outfit saved as Vicki in look 14 (it may take some seconds)"));
-    let mut chunk = vec![0u8; 1 << 20];
-    let ours = (chunk.as_ptr() as usize, chunk.as_ptr() as usize + chunk.len());
-    let (mut at, mut regions, mut read, mut hits, mut told, mut shapes) = (0x1_0000usize, 0u32, 0u64, 0u32, 0u32, 0u32);
-    let mut stopped = "";
-    while at < 0x7fff_ffff_0000 {
-        // SAFETY: a query of our own address space.
-        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        if unsafe { VirtualQuery(at as *const c_void, &mut info, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
-            break;
-        }
-        let (base, size) = (info.BaseAddress as usize, info.RegionSize);
-        if size == 0 {
-            break;
-        }
-        if info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE && !(base < ours.1 && base + size > ours.0) {
-            regions += 1;
-            let mut off = 0;
-            while off < size {
-                let n = (size - off).min(chunk.len());
-                if mem::bytes(base + off, &mut chunk[..n]) {
-                    read += n as u64;
-                    let mut i = 0;
-                    while i + 4 <= n {
-                        if chunk[i] == 0xcf && chunk[i + 1] == 0xbd && chunk[i + 2] == 0xa1 && chunk[i + 3] == 0x11 {
-                            hits += 1;
-                            let place = base + off + i;
-                            // The words around it, as far as they can be read.
-                            let from = place.saturating_sub(AROUND).max(base);
-                            let mut window = vec![0u8; (place + AROUND).min(base + size) - from];
-                            if told < 80 && mem::bytes(from, &mut window) {
-                                let word = |k: usize| u32::from_le_bytes([window[k], window[k + 1], window[k + 2], window[k + 3]]);
-                                let mut near = String::new();
-                                let (mut found, mut plain) = (0, 0);
-                                for other in OTHERS.iter().chain([&VARIANT]) {
-                                    let mut any = false;
-                                    for k in (0..window.len().saturating_sub(3)).step_by(4) {
-                                        if word(k) == *other {
-                                            let far = (from + k) as i64 - place as i64;
-                                            near.push_str(&format!(" {other:08x} at {far:+#x}"));
-                                            any = true;
-                                        }
-                                    }
-                                    if any && *other != VARIANT {
-                                        found += 1;
-                                    }
-                                }
-                                for k in (0..window.len().saturating_sub(3)).step_by(4) {
-                                    if word(k) == PLAIN {
-                                        plain += 1;
-                                    }
-                                }
-                                // Test 8: where the five stand as consecutive 8-byte pairs in the
-                                // order the script added them (the saved outfit itself, not the
-                                // look's own list), the words around are written too: 0x100 before
-                                // to 0x140 after, sixteen to a line, a dot for a zero.
-                                //
-                                // Test 9: those two places (8 bytes from piece to piece) were
-                                // working copies and freed blocks. Written out now: every place
-                                // where the next piece b9871841 stands some other distance d after
-                                // and the piece before, 222a479c, the same distance before (seen:
-                                // d = 0x18 and d = 0x80), 0x400 either side, and where 54451fcd
-                                // stands within 0x4000.
-                                let step = (1..=0x80usize).map(|k| k * 4).find(|d| mem::u32(place + d) == Some(OTHERS[0]));
-                                let strict = step.is_some_and(|d| d != 8 && mem::u32(place.wrapping_sub(d)) == Some(OTHERS[3]));
-                                if strict && shapes < 8 {
-                                    shapes += 1;
-                                    let d = step.unwrap_or(0);
-                                    let wide = place.saturating_sub(0x4000).max(base);
-                                    let mut far = vec![0u8; (place + 0x4000).min(base + size) - wide];
-                                    let mut fifth = String::new();
-                                    if mem::bytes(wide, &mut far) {
-                                        for k in (0..far.len().saturating_sub(3)).step_by(4) {
-                                            if u32::from_le_bytes([far[k], far[k + 1], far[k + 2], far[k + 3]]) == OTHERS[1] && fifth.len() < 120 {
-                                                fifth.push_str(&format!(" {:+#x}", (wide + k) as i64 - place as i64));
-                                            }
-                                        }
-                                    }
-                                    say(format_args!("research: pieces {d:#x} apart at {place:#x}; 54451fcd within 0x4000 at:{}", if fifth.is_empty() { " nowhere" } else { &fifth }));
-                                    let low = place.saturating_sub(0x400).max(base);
-                                    let mut around = vec![0u8; (place + 0x400).min(base + size) - low];
-                                    if mem::bytes(low, &mut around) {
-                                        say(format_args!("research: at {place:#x} (region {base:#x}, {} KiB); the words around, from {:+#x}:", size / 1024, low as i64 - place as i64));
-                                        for (row, words) in around.chunks(64).enumerate() {
-                                            let mut text = String::new();
-                                            for w in words.chunks_exact(4) {
-                                                let v = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
-                                                if v == 0 {
-                                                    text.push_str(" .");
-                                                } else {
-                                                    text.push_str(&format!(" {v:x}"));
-                                                }
-                                            }
-                                            say(format_args!("research:   {:+#06x}:{text}", (low + row * 64) as i64 - place as i64));
-                                        }
-                                    }
-                                }
-                                if found >= 3 {
-                                    told += 1;
-                                    say(format_args!(
-                                        "research: 11a1bdcf at {place:#x} (region {base:#x}, {} KiB, type {:#x}):{near}; the plain variant 44e21c90 stands {plain} times within {AROUND:#x}",
-                                        size / 1024,
-                                        info.Type
-                                    ));
-                                }
-                            }
-                        }
-                        i += 4;
-                    }
-                }
-                off += n;
-            }
-        }
-        at = base.saturating_add(size);
-        if started.elapsed().as_secs() >= 90 {
-            stopped = " (stopped after 90 s, not all of it searched)";
-            break;
-        }
-    }
-    say(format_args!(
-        "research: search done in {:.1} s{stopped}: {regions} regions, {} MiB read, 11a1bdcf found {hits} times, {told} of them with at least three of the others near",
-        started.elapsed().as_secs_f32(),
-        read >> 20
-    ));
 }
 
 /// Places the hooks, all at once with the game's other threads held.

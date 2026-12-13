@@ -22,6 +22,13 @@ $kept = @{
 # Not a character: the stand-in the game uses in cutscenes.
 $left_out = @('cs_null')
 
+# Ambient peds (not cs_*) offered in addition to the story characters, from the same names.json:
+# id, menu name, model (its key is read from the file), kind.
+$extras = @(
+    @('local_swim_f',      'Local Swim (F)',        'a_f_x_aa_local_swim_mixed_mid_00',  'f'),
+    @('local_swim_high_f', 'Local Swim (High) (F)', 'a_f_x_aa_local_swim_mixed_high_00', 'f')
+)
+
 # Women and men, told by the name alone (2026-12-07; nothing in the list says it, and nothing of
 # the game was read for it). Everyone in neither list is "not told by the name": a role
 # ("Hotel Bartender") or a name that can be either ("Jordan"). The picker puts a lead's own kind
@@ -61,6 +68,11 @@ yasmani_cabrera zach zeek
 $json = [IO.File]::ReadAllText($Names, [Text.Encoding]::UTF8) | ConvertFrom-Json
 $rows = foreach ($p in $json.peds.PSObject.Properties) {
     $model = [string]$p.Value.model
+    $extra = $extras | Where-Object { $_[2] -eq $model } | Select-Object -First 1
+    if ($extra) {
+        [pscustomobject]@{ Id = $extra[0]; Name = $extra[1]; Key = [Convert]::ToUInt64($p.Name.Substring(2), 16); Kind = $extra[3]; Bare = $extra[0] }
+        continue
+    }
     if ($model -notlike 'cs_*' -or $left_out -contains $model) { continue }
     $id = $model.Substring(3); $name = [string]$p.Value.name; $bare = $id
     $kind = if ($women -contains $bare) { 'f' } elseif ($men -contains $bare) { 'm' } else { '?' }

@@ -196,6 +196,9 @@ pub const ALL: &[(&str, &str, u64, u8)] = &[
     ("liquid_wilson", "Liquid Wilson", 0xefcf_d42b_948e_15c3, b'?'),
     ("little_sal", "Little Sal", 0x78b2_0460_5ba1_3d15, b'm'),
     ("liz_jackson", "Liz Jackson", 0x4cb4_5e27_5795_d02a, b'f'),
+    ("local_swim_f", "Local Swim (F)", 0xa6ff_e863_ff22_6dff, b'f'),
+    ("local_swim_high_f", "Local Swim (High) (F)", 0x21b7_0666_a251_1c22, b'f'),
+    // ^ Ambient beach peds (not cs_*), kept by the script's $extras list.
     ("lorena_caminos", "Lorena", 0xfa19_0cf1_8324_a6f2, b'f'),
     ("lori", "Lori", 0x02df_496e_0482_eb58, b'f'),
     ("lucia_dad", "Lucia Dad", 0x62c9_fb89_039f_1429, b'm'),

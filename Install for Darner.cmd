@@ -19,7 +19,7 @@ echo Installed:  %MODS%\%MOD%
 if exist "%MODS%\%OTHER%" echo.
 if exist "%MODS%\%OTHER%" echo NOTE: %OTHER% is in that folder too. The two mods must not be used together: delete one of them.
 echo.
-echo Start Darner as usual and press F5 in the game.
+echo Start Darner as usual and press F4 in the game to open the menu (the menu key can be changed).
 echo.
 pause
 exit /b 0

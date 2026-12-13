@@ -34,7 +34,7 @@ echo.
 echo Installed:  %TARGET%\winmm.dll
 echo.
 echo Only one mod can be there as winmm.dll: this replaced any that was there before.
-echo Start CNF as usual and press F5 in the game.
+echo Start CNF as usual and press F4 in the game to open the menu (the menu key can be changed).
 echo.
 pause
 exit /b 0

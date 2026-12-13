@@ -1,0 +1,6 @@
+# Rust build output
+source/target/
+
+# Runtime files beside the DLL
+*.log
+protagonist-swap.ini
