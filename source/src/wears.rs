@@ -1396,12 +1396,21 @@ unsafe extern "C" fn outfit_entered(regs: *mut Regs) {
         return;
     };
     let wearing = lead.wearing();
+    let wardrobe_pick = WARDROBE_DRESS
+        .lock()
+        .ok()
+        .and_then(|mut w| w.iter().position(|(p, _)| *p == regs.rcx).map(|i| w.remove(i)))
+        .is_some();
     game_view_at_dress(lead, regs.rdx);
     match lead.worn(regs.rdx) {
         Some(look) => {
-            lead.files_this_session(look);
-            wears_said(lead, if wearing { "dressed in the other look" } else { "dressed in their own default look" }, regs.rdx, regs.rcx, regs.ret);
-            regs.rdx = look;
+            if wardrobe_pick && wearing && settings::wardrobe(lead.index) == Wardrobe::Auto {
+                wears_said(lead, "dressed in the wardrobe's pick (Auto: let through)", regs.rdx, regs.rcx, regs.ret);
+            } else {
+                lead.files_this_session(look);
+                wears_said(lead, if wearing { "dressed in the other look" } else { "dressed in their own default look" }, regs.rdx, regs.rcx, regs.ret);
+                regs.rdx = look;
+            }
         }
         None if wearing => wears_said(lead, "dressed in a look left as it is", regs.rdx, regs.rcx, regs.ret),
         None => {}
@@ -1997,6 +2006,19 @@ fn fit_states(new: u32, ret: u64, ids: &[u32], what: &str) {
     }
 }
 
+/// The wardrobe's dress-from-state applier (`game+0x3eb92a7`, the script "dress a ped from a
+/// state" command). A dress requested through it is the player's wardrobe pick, composed on the
+/// ped's own body. With Body: Own that body is Lucia's, so Auto's `hers` rule would take every
+/// pick for an outfit made for Lucia herself and snap it back to the look picked in F5 (the user,
+/// 2026-12-18: the wardrobe could not change Andrea's clothes, always the same red jumpsuit).
+/// Such a dress is let through in Auto; mission outfits come through other appliers and are still
+/// guarded.
+const WARDROBE_APPLIER: u64 = 0x03eb_92a7;
+/// A wardrobe dress just requested: the ped and when. `state_put_on` (the dress-from-state hook)
+/// fires before `outfit_entered` (the dress hook) in the same call chain, so the flag is set there
+/// and consumed here for the same ped.
+static WARDROBE_DRESS: Mutex<Vec<(u64, std::time::Instant)>> = Mutex::new(Vec::new());
+
 /// TEST 12: the game dresses a ped from a state (`rcx` the ped, `edx` the state's handle): which
 /// state goes onto which lead, written down (200 times a session at most).
 unsafe extern "C" fn state_put_on(regs: *mut Regs) {
@@ -2007,6 +2029,15 @@ unsafe extern "C" fn state_put_on(regs: *mut Regs) {
     let Some(lead) = mem::u64(regs.rcx as usize + 0x20).and_then(|r| lead_of_record(r, regs.rcx)) else {
         return;
     };
+    if regs.ret.wrapping_sub(BASE.load(Relaxed) as u64) == WARDROBE_APPLIER {
+        if let Ok(mut w) = WARDROBE_DRESS.lock() {
+            let now = std::time::Instant::now();
+            w.retain(|(_, t)| now.duration_since(*t) < std::time::Duration::from_secs(2));
+            if w.len() < 32 {
+                w.push((regs.rcx, now));
+            }
+        }
+    }
     game_view_pending(lead, regs.rdx as u32);
     if let Ok(mut m) = BASE_OF.lock() {
         if let Some(i) = m.iter().position(|f| f.0 == regs.rdx as u32) {
