@@ -2,6 +2,13 @@
 
 本分支（**By : Seifer.Tong**）相對於上游 [Sweet-Victory/protagonist-swap-mod](https://github.com/Sweet-Victory/protagonist-swap-mod) **alpha 2.2** 的全部修改。
 
+## alpha 2.2-zhTW (wardrobe fix) — 2026-12-18
+
+### 行為修正
+- **Auto 下衣櫃換不了衣服（重大修正）**：`Body: Own` 時遊戲衣櫃把每件衣服都合成在 Lucia 自己的身體上，Auto 的「衣服含 Lucia 身體＝做給 Lucia 本人的衣服」規則（`worn_under` 的 `hers`）於是把玩家在衣櫃選的每件衣服都誤判為 Lucia 本人衣服，秒換回 F5 選的外觀——衣櫃永遠固定同一件（紅色連身衣）。ini 的 `wardrobe = on` 對 Lucia 讀成 Auto，重開後必現（選單剛換角色時是真 On，故暫時正常）。
+  修法：新增 `WARDROBE_APPLIER`（`game+0x3eb92a7`，衣櫃「從 state 著裝」的 script applier）；`state_put_on`（同一呼叫鏈中先於 `outfit_entered` 觸發）把該 ped 標記為「衣櫃選的」，`outfit_entered` 的 Auto 分支放行該件、不換回。任務／劇情強制換裝走其他 applier，仍受 Auto 守衛，swap 保護不變。log 新增 `dressed in the wardrobe's pick (Auto: let through)`。
+- 三個執行環境的 DLL 同步重建（`for-CNF/winmm.dll`、`for-Darner/`、`for-VODKA/`）。
+
 ## alpha 2.2-zhTW (crash guard) — 2026-12-13
 
 ### 介面與語言
