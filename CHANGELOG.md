@@ -2,6 +2,13 @@
 
 本分支（**By : Seifer.Tong**）相對於上游 [Sweet-Victory/protagonist-swap-mod](https://github.com/Sweet-Victory/protagonist-swap-mod) **alpha 2.2** 的全部修改。
 
+## alpha 2.2-zhTW (barber fix) — 2026-12-25
+
+### 行為修正
+- **沙龍換髮被鎖死（重大修正）**：`fit_states` 的過期基底守衛拿「ped 當前身體」比對衣櫃基底；沙龍確認換髮時遊戲已把新髮型寫進基底、ped 卻還穿舊髮型，差了幾個 piece 就被誤判成換角色殘留的舊身體，基底被清空寫回舊髮型——每次確認都还原，髮型永遠固定同一個。沙龍預覽不受影響，只有「確認」那一下被擋。
+  修法：新增 `COMPOSED_SEEN`（換角色以來遊戲合成過的 piece 白名單；換角色、開新場次時清空）。基底與 ped 身體只差 ≤3 件、且差異件全在白名單內（＝沙龍預覽過的髮型，不是別角色的身體）→ 接受基底、不重寫；換角後的舊身體守衛原樣生效。log 新增 `... (the barber's hair): left as the game has it`。
+- 三個執行環境的 DLL 同步重建（`for-CNF/winmm.dll`、`for-Darner/`、`for-VODKA/`）。
+
 ## alpha 2.2-zhTW (wardrobe fix) — 2026-12-18
 
 ### 行為修正

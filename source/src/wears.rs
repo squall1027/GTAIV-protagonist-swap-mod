@@ -1693,6 +1693,10 @@ static COMPOSED_FROM: Mutex<Vec<(u32, Pieces)>> = Mutex::new(Vec::new());
 /// The base state a new state was put together from, by the new state's handle: when the game
 /// dresses a lead from it, the lead's wardrobe base is known (`Lead::base_id`).
 static BASE_OF: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+/// The pieces the game has put together since the last character change: a base that differs
+/// from the ped's body only by such pieces is a barber's hair edit, not a stale body left by a
+/// swap (seen 2026-12-25: rewriting it gave the old hair back and locked every salon pick).
+static COMPOSED_SEEN: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
 /// Per lead: the body's pieces of the state the game is about to dress them from.
 static PENDING_BODY: Mutex<[Option<Pieces>; 2]> = Mutex::new([None, None]);
 /// A fill of a state from a ped that has begun: (OS thread, ped, state, mode).
@@ -1902,6 +1906,32 @@ fn fit_states(new: u32, ret: u64, ids: &[u32], what: &str) {
             lead.base_id.store(ids[0] as usize, Relaxed);
             continue;
         }
+        // The barber writes the new hair into the base while the ped still renders the old one,
+        // so the base legitimately lacks a piece of the ped's body and holds a few it has not:
+        // when every such piece was composed since the last character change, it is that hair
+        // edit and the base is left as the game has it.
+        let missing: Pieces = want.iter().filter(|p| !base.contains(p)).copied().collect();
+        let outsiders: Pieces = base.iter().filter(|p| !want.contains(p)).copied().collect();
+        let hair_edit = !missing.is_empty()
+            && missing.len() <= 3
+            && outsiders.len() <= 3
+            && COMPOSED_SEEN
+                .lock()
+                .map(|s| missing.iter().chain(outsiders.iter()).all(|p| s.contains(p)))
+                .unwrap_or(false);
+        if hair_edit {
+            lead.base_id.store(ids[0] as usize, Relaxed);
+            if said {
+                say(format_args!(
+                    "{}: the base {:#x} differs from the ped's body by {} missing and {} foreign pieces, all composed since the last character change (the barber's hair): left as the game has it",
+                    lead.name,
+                    ids[0],
+                    missing.len(),
+                    outsiders.len()
+                ));
+            }
+            continue;
+        }
         // Only a base known to be this lead's: the other lead's base (Lucia's 0x10025 while
         // Jason wears someone) must never be rewritten, or the story's outfit on that lead
         // fights the rewrite (seen 2026-12-13: flicker after a checkpoint restart).
@@ -1930,6 +1960,18 @@ fn fit_states(new: u32, ret: u64, ids: &[u32], what: &str) {
             ));
         }
         break;
+    }
+    // Remembered only after the decision above: the base's own pieces must not vouch for
+    // themselves as a hair edit at the very merge that carries them.
+    if let Ok(mut seen) = COMPOSED_SEEN.lock() {
+        for piece in &base {
+            if seen.len() >= 4096 {
+                break;
+            }
+            if !seen.contains(piece) {
+                seen.push(*piece);
+            }
+        }
     }
     // Where the worn look's pieces go that the base lacks: the first state laid over it, or
     // the base itself when it is the only one.
@@ -2431,6 +2473,9 @@ unsafe extern "C" fn create_entered(_regs: *mut Regs) {
     if let Ok(mut m) = BASE_OF.lock() {
         m.clear();
     }
+    if let Ok(mut seen) = COMPOSED_SEEN.lock() {
+        seen.clear();
+    }
     VIEW_SAID.store(0, Relaxed);
     for lead in &LEADS {
         // Asked for at once, and again when the lead's ped is built (`files_this_session`):
@@ -2506,6 +2551,13 @@ unsafe extern "C" fn tick(_regs: *mut Regs) {
         let Some(before) = before else { continue };
         if before == now {
             continue;
+        }
+        if now.0 != before.0 {
+            // Another character: what the game composed for the previous one is no evidence
+            // about this one's body, so a stale base is not mistaken for a hair edit.
+            if let Ok(mut seen) = COMPOSED_SEEN.lock() {
+                seen.clear();
+            }
         }
         // Another character with Body: Theirs would need a load (the ped is the character's
         // model). Give the body back so swaps stay live; if the ped is still the character's
