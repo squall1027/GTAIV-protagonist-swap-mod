@@ -1900,36 +1900,40 @@ fn fit_states(new: u32, ret: u64, ids: &[u32], what: &str) {
         }
         let Some(want) = lead.ped_body().or_else(|| lead.default_body()) else { continue };
         let held = base.iter().filter(|p| want.contains(p)).count();
-        let foreign = base.iter().filter(|p| !want.contains(p)).count();
-        // The base must hold every piece of the current character's default body: two characters
+        let outsiders: Pieces = base.iter().filter(|p| !want.contains(p)).copied().collect();
+        // The base holds the whole current body: remember it for the next swap. Two characters
         // of the same sex share most of it, so a fraction alone would pass the previous
         // character's base (seen 2026-12-13: A's body under B's wardrobe clothes).
-        if held == want.len() && foreign * 3 <= base.len() {
-            // The base is this lead's current body: remember it for the next swap.
+        if held == want.len() && outsiders.len() * 3 <= base.len() {
             lead.base_id.store(ids[0] as usize, Relaxed);
             continue;
         }
         // The game keeps the lead's OWN body in their wardrobe base (Lucia's 0x10025) even while
         // they wear a character, so the base differs from the ped's rendered body by the whole
-        // body swap, over the hair threshold below (seen 2026-12-27: Lucia as Mandy, 7 pieces,
-        // every salon pick rewritten back to the old hair). When the base is the lead's own body
-        // with a small hair edit composed since the last character change, give it the character's
-        // body WITH that hair: the wardrobe then shows the salon pick, and Lucia's Auto (which
-        // refuses an outfit of her own body) lets it through. Jason's base is the character's
-        // body already, so this does not fire for him and the guard below is unchanged.
+        // body swap (seen 2026-12-27: Lucia as Mandy, 7 pieces, every salon pick rewritten back
+        // to the old hair). When the base is the lead's own body with a small hair edit, give it
+        // the character's body WITH that hair: the wardrobe shows the salon pick, and Lucia's
+        // Auto (which refuses an outfit of her own body) lets it through.
         let own = look_pieces(lead.own_look.load(Relaxed) as u64).unwrap_or_default();
         if !own.is_empty() {
             let gone: Pieces = own.iter().filter(|p| !base.contains(p)).copied().collect();
             let added: Pieces = base.iter().filter(|p| !own.contains(p)).copied().collect();
-            let own_hair = !gone.is_empty()
+            // Only the ADDED hair must be recent (the salon pick composed since the last
+            // character change); the removed old hair is the lead's own and need not be — it is
+            // often their default hair, composed before the swap, so requiring it recent never
+            // fired.
+            let own_hair = (!gone.is_empty() || !added.is_empty())
                 && gone.len() <= 3
                 && added.len() <= 3
                 && COMPOSED_SEEN
                     .lock()
-                    .map(|s| gone.iter().chain(added.iter()).all(|p| s.contains(p)))
+                    .map(|s| added.iter().all(|p| s.contains(p)))
                     .unwrap_or(false);
             if own_hair {
-                let fixed: Pieces = want.iter().filter(|p| !gone.contains(p)).copied().chain(added.iter().copied()).collect();
+                // Replace in the character's body every piece of a hair component the edit added
+                // (the old hair variant) by the new one: exactly one hair, character body.
+                let comps: Vec<u32> = added.iter().map(|p| p.0).collect();
+                let fixed: Pieces = want.iter().filter(|p| !comps.contains(&p.0)).copied().chain(added.iter().copied()).collect();
                 let _ = gcall(c.clear as usize, [u64::from(ids[0]), 0, 0, 0, 0, 0], "the composer's clear");
                 for piece in &fixed {
                     let pair = [piece.0, piece.1];
@@ -1939,9 +1943,10 @@ fn fit_states(new: u32, ret: u64, ids: &[u32], what: &str) {
                 let n = HAIR_SAID.fetch_add(1, Relaxed);
                 if n < 120 || n % 500 == 0 {
                     say(format_args!(
-                        "{}: the base {:#x} is their own body with a hair edit ({} removed, {} added, all composed since the last character change): given the character's body with the new hair, {} pieces (the barber's hair)",
+                        "{}: the base {:#x} is their own body ({} pieces) with a hair edit ({} removed, {} added, the new hair composed since the last character change): given the character's body with the new hair, {} pieces (the barber's hair)",
                         lead.name,
                         ids[0],
+                        own.len(),
                         gone.len(),
                         added.len(),
                         fixed.len()
@@ -1950,30 +1955,34 @@ fn fit_states(new: u32, ret: u64, ids: &[u32], what: &str) {
                 continue;
             }
         }
-        // The barber writes the new hair into the base while the ped still renders the old one,
-        // so the base legitimately lacks a piece of the ped's body and holds a few it has not:
-        // when every such piece was composed since the last character change, it is that hair
-        // edit and the base is left as the game has it.
-        let missing: Pieces = want.iter().filter(|p| !base.contains(p)).copied().collect();
-        let outsiders: Pieces = base.iter().filter(|p| !want.contains(p)).copied().collect();
-        let hair_edit = !missing.is_empty()
-            && missing.len() <= 3
-            && outsiders.len() <= 3
+        // The base legitimately LACKS body pieces that the overlays, the salon cape or the script
+        // supply, so counting missing pieces is brittle (seen 2026-12-27: Jason as Raul, the base
+        // holds the 18-piece core while an overlay carries 8 more of the ped's 26; on a shared
+        // date the salon chair ped wears a 32-piece cape look, and the missing cape/overlay pieces
+        // rewrote every salon pick back to the old hair). What marks a STALE base is FOREIGN
+        // pieces of another character, not missing ones: the barber writes the new look into the
+        // base while the ped still renders the old one, adding foreign pieces all composed since
+        // the last character change. A hair edit adds only a few; a BEARD style/colour edit changes
+        // several pieces at once (seen up to 9 foreign of a 23-piece base), so the cap must allow
+        // multi-piece salon edits. Keep such a base as the game has it, as long as it still holds
+        // at least half of the ped's current body (guards against a degenerate or wrong body).
+        let recent = outsiders.len() <= 12
             && COMPOSED_SEEN
                 .lock()
-                .map(|s| missing.iter().chain(outsiders.iter()).all(|p| s.contains(p)))
+                .map(|s| outsiders.iter().all(|p| s.contains(p)))
                 .unwrap_or(false);
-        if hair_edit {
+        if recent && held * 2 >= want.len() {
             lead.base_id.store(ids[0] as usize, Relaxed);
-            let n = HAIR_SAID.fetch_add(1, Relaxed);
-            if n < 120 || n % 500 == 0 {
-                say(format_args!(
-                    "{}: the base {:#x} differs from the ped's body by {} missing and {} foreign pieces, all composed since the last character change (the barber's hair): left as the game has it",
-                    lead.name,
-                    ids[0],
-                    missing.len(),
-                    outsiders.len()
-                ));
+            if !outsiders.is_empty() {
+                let n = HAIR_SAID.fetch_add(1, Relaxed);
+                if n < 120 || n % 500 == 0 {
+                    say(format_args!(
+                        "{}: the base {:#x} holds the current body with {} foreign pieces, all composed since the last character change (the barber's hair/beard): left as the game has it",
+                        lead.name,
+                        ids[0],
+                        outsiders.len()
+                    ));
+                }
             }
             continue;
         }
@@ -1999,7 +2008,7 @@ fn fit_states(new: u32, ret: u64, ids: &[u32], what: &str) {
                 ids[0],
                 held,
                 base.len(),
-                foreign,
+                outsiders.len(),
                 want.len(),
                 now.len()
             ));
