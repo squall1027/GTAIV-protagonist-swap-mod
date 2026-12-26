@@ -2,6 +2,14 @@
 
 本分支（**By : Seifer.Tong**）相對於上游 [Sweet-Victory/protagonist-swap-mod](https://github.com/Sweet-Victory/protagonist-swap-mod) **alpha 2.2** 的全部修改。
 
+## alpha 2.2-zhTW (barber fix 2) — 2026-12-27
+
+### 行為修正
+- **女角色（Lucia）沙龍換髮仍被鎖死**：前一個 barber fix 只守住「基底≈ped 當前身體」的小偏差（Jason 的情況，log 可見大量 `the barber's hair: left as the game has it`）。但遊戲把 Lucia 的衣櫃基底 `0x10025` 維持成**她自己的身體**（約 33 件），而她扮演 Mandy 時 ped 渲染的是 Mandy 的身體（約 39 件）——兩者相差整個換身 delta（約 7 件），超過 `hair_edit` 的 ≤3 門檻，於是不被當成髮型編輯，走過期基底改寫，把沙龍剛寫進基底的新髮洗回舊髮；每次確認都還原，髮型永遠固定。且就算保留 Lucia-body 基底，Auto 也會因「含 Lucia 身體」拒絕該服裝。
+  修法：`fit_states` 新增專屬分支——當基底實際上是「lead 自身身體＋換角以來合成過的小編輯（≤3 件 removed、≤3 件 added，全在 `COMPOSED_SEEN`）」時，辨識為沙龍髮型編輯，把基底改寫成**角色身體＋新髮**（`want` 去掉編輯移除的舊髮、加上編輯新增的新髮），而非原樣保留 Lucia 身體。如此衣櫃服裝顯示沙龍選的髮型，Auto 也放行（不含 Lucia 身體）。Jason 的基底本就是角色身體，此分支不觸發，原守衛完全不變。
+- **髮型編輯日誌獨立預算**：新增 `HAIR_SAID`（開新場次歸零），兩條 barber 分支的 log 不再受 merge 日誌 300 條上限影響——先前 Jason 的沙龍把額度用光，導致 Lucia 沙龍的基底判定完全靜默、無從診斷。
+- 三個執行環境的 DLL 同步重建（`for-CNF/winmm.dll`、`for-Darner/`、`for-VODKA/`）。
+
 ## alpha 2.2-zhTW (barber fix) — 2026-12-25
 
 ### 行為修正

@@ -1702,6 +1702,9 @@ static PENDING_BODY: Mutex<[Option<Pieces>; 2]> = Mutex::new([None, None]);
 /// A fill of a state from a ped that has begun: (OS thread, ped, state, mode).
 static FILLS: Mutex<Vec<(u32, u64, u32, u8)>> = Mutex::new(Vec::new());
 static VIEW_SAID: AtomicU64 = AtomicU64::new(0);
+/// The barber's hair decisions, logged on their own budget so a salon visit still shows after
+/// the merge log's 300 have been spent (Jason's salon spent them before Lucia's, 2026-12-27).
+static HAIR_SAID: AtomicU64 = AtomicU64::new(0);
 /// The fill routine's way out: its pops before the `ret` (the result is in `al` by then).
 /// Kept as alpha 2.1 has them: the hook on the way out is not placed (`TEST_20` is off).
 #[allow(dead_code)]
@@ -1906,6 +1909,47 @@ fn fit_states(new: u32, ret: u64, ids: &[u32], what: &str) {
             lead.base_id.store(ids[0] as usize, Relaxed);
             continue;
         }
+        // The game keeps the lead's OWN body in their wardrobe base (Lucia's 0x10025) even while
+        // they wear a character, so the base differs from the ped's rendered body by the whole
+        // body swap, over the hair threshold below (seen 2026-12-27: Lucia as Mandy, 7 pieces,
+        // every salon pick rewritten back to the old hair). When the base is the lead's own body
+        // with a small hair edit composed since the last character change, give it the character's
+        // body WITH that hair: the wardrobe then shows the salon pick, and Lucia's Auto (which
+        // refuses an outfit of her own body) lets it through. Jason's base is the character's
+        // body already, so this does not fire for him and the guard below is unchanged.
+        let own = look_pieces(lead.own_look.load(Relaxed) as u64).unwrap_or_default();
+        if !own.is_empty() {
+            let gone: Pieces = own.iter().filter(|p| !base.contains(p)).copied().collect();
+            let added: Pieces = base.iter().filter(|p| !own.contains(p)).copied().collect();
+            let own_hair = !gone.is_empty()
+                && gone.len() <= 3
+                && added.len() <= 3
+                && COMPOSED_SEEN
+                    .lock()
+                    .map(|s| gone.iter().chain(added.iter()).all(|p| s.contains(p)))
+                    .unwrap_or(false);
+            if own_hair {
+                let fixed: Pieces = want.iter().filter(|p| !gone.contains(p)).copied().chain(added.iter().copied()).collect();
+                let _ = gcall(c.clear as usize, [u64::from(ids[0]), 0, 0, 0, 0, 0], "the composer's clear");
+                for piece in &fixed {
+                    let pair = [piece.0, piece.1];
+                    let _ = gcall(c.add as usize, [pair.as_ptr() as u64, u64::from(ids[0]), 0, 0, 0, 0], "the composer's add");
+                }
+                lead.base_id.store(ids[0] as usize, Relaxed);
+                let n = HAIR_SAID.fetch_add(1, Relaxed);
+                if n < 120 || n % 500 == 0 {
+                    say(format_args!(
+                        "{}: the base {:#x} is their own body with a hair edit ({} removed, {} added, all composed since the last character change): given the character's body with the new hair, {} pieces (the barber's hair)",
+                        lead.name,
+                        ids[0],
+                        gone.len(),
+                        added.len(),
+                        fixed.len()
+                    ));
+                }
+                continue;
+            }
+        }
         // The barber writes the new hair into the base while the ped still renders the old one,
         // so the base legitimately lacks a piece of the ped's body and holds a few it has not:
         // when every such piece was composed since the last character change, it is that hair
@@ -1921,7 +1965,8 @@ fn fit_states(new: u32, ret: u64, ids: &[u32], what: &str) {
                 .unwrap_or(false);
         if hair_edit {
             lead.base_id.store(ids[0] as usize, Relaxed);
-            if said {
+            let n = HAIR_SAID.fetch_add(1, Relaxed);
+            if n < 120 || n % 500 == 0 {
                 say(format_args!(
                     "{}: the base {:#x} differs from the ped's body by {} missing and {} foreign pieces, all composed since the last character change (the barber's hair): left as the game has it",
                     lead.name,
@@ -2477,6 +2522,7 @@ unsafe extern "C" fn create_entered(_regs: *mut Regs) {
         seen.clear();
     }
     VIEW_SAID.store(0, Relaxed);
+    HAIR_SAID.store(0, Relaxed);
     for lead in &LEADS {
         // Asked for at once, and again when the lead's ped is built (`files_this_session`):
         // the game puts the save's outfit together from what is loaded by then.
