@@ -1697,6 +1697,13 @@ static BASE_OF: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
 /// from the ped's body only by such pieces is a barber's hair edit, not a stale body left by a
 /// swap (seen 2026-12-25: rewriting it gave the old hair back and locked every salon pick).
 static COMPOSED_SEEN: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+/// Whether a lead has changed character LIVE this session (set in `tick`, cleared at a session
+/// start). A stale base of another character only exists after such a swap; right after a load
+/// the base comes from the save and IS the current character's body, so its salon hair edit need
+/// not be in COMPOSED_SEEN (which a load clears) to be kept (seen 2026-12-27: a loaded save's
+/// Lucia hair, 1 foreign of 35, was rewritten back to the default hair because the whitelist had
+/// just been cleared and the saved hair had not been composed again yet).
+static SWAPPED_THIS_SESSION: AtomicBool = AtomicBool::new(false);
 /// Per lead: the body's pieces of the state the game is about to dress them from.
 static PENDING_BODY: Mutex<[Option<Pieces>; 2]> = Mutex::new([None, None]);
 /// A fill of a state from a ped that has begun: (OS thread, ped, state, mode).
@@ -1955,6 +1962,31 @@ fn fit_states(new: u32, ret: u64, ids: &[u32], what: &str) {
                 continue;
             }
         }
+        // Right after a load (no live character swap yet this session) the base comes from the
+        // save and IS the current character's body, so a salon hair edit saved with it need not
+        // be in COMPOSED_SEEN, which the load just cleared (seen 2026-12-27: a loaded Lucia hair,
+        // 1 foreign of 35, was rewritten back to the default hair because the saved hair had not
+        // been composed again yet). Keep a base that holds almost the whole current body with
+        // only a few foreign pieces. After a live swap this is disabled and the recency guard
+        // below catches a stale same-sex base instead.
+        if !SWAPPED_THIS_SESSION.load(Relaxed)
+            && held + 3 >= want.len()
+            && outsiders.len() <= 12
+        {
+            lead.base_id.store(ids[0] as usize, Relaxed);
+            if !outsiders.is_empty() {
+                let n = HAIR_SAID.fetch_add(1, Relaxed);
+                if n < 120 || n % 500 == 0 {
+                    say(format_args!(
+                        "{}: the base {:#x} holds the current body with {} foreign pieces on a fresh load (no swap yet): left as the game has it (the saved barber's hair)",
+                        lead.name,
+                        ids[0],
+                        outsiders.len()
+                    ));
+                }
+            }
+            continue;
+        }
         // The base legitimately LACKS body pieces that the overlays, the salon cape or the script
         // supply, so counting missing pieces is brittle (seen 2026-12-27: Jason as Raul, the base
         // holds the 18-piece core while an overlay carries 8 more of the ped's 26; on a shared
@@ -1995,21 +2027,38 @@ fn fit_states(new: u32, ret: u64, ids: &[u32], what: &str) {
         if LEADS.iter().any(|l| l.index != lead.index && l.base_id.load(Relaxed) == ids[0] as usize) {
             continue;
         }
+        // The ped's rendered body (ped_body) counts head accessories the current outfit supplies
+        // as "body" too, so writing it whole bakes a hat into the permanent base where the
+        // wardrobe's clothes overlay can never remove it (seen 2026-12-27: Lucia's base given
+        // f7b47268:0ca9532a, a hat that survived every underwear pick). Keep only pieces of a
+        // component the character's default body composes: the body and the salon hair (both
+        // body-component pieces) stay, outfit hats go. When the default body cannot be read, or
+        // the filter would gut the body, fall back to the whole rendered body.
+        let target: Pieces = match lead.default_body() {
+            Some(d) if !d.is_empty() => {
+                let comps: Vec<u32> = d.iter().map(|p| p.0).collect();
+                let kept: Pieces = want.iter().filter(|p| comps.contains(&p.0)).copied().collect();
+                if kept.len() * 2 >= want.len() { kept } else { want.clone() }
+            }
+            _ => want.clone(),
+        };
+        let dropped = want.len() - target.len();
         let _ = gcall(c.clear as usize, [u64::from(ids[0]), 0, 0, 0, 0, 0], "the composer's clear");
-        for piece in &want {
+        for piece in &target {
             let pair = [piece.0, piece.1];
             let _ = gcall(c.add as usize, [pair.as_ptr() as u64, u64::from(ids[0]), 0, 0, 0, 0], "the composer's add");
         }
         let now = items_of(ids[0]);
         if said {
             say(format_args!(
-                "{}: the wardrobe is ON but the base {:#x} held another body ({} of its {} pieces are the ped's body, {} foreign): given the ped's {} body pieces, {} now; the overlays are kept",
+                "{}: the wardrobe is ON but the base {:#x} held another body ({} of its {} pieces are the ped's body, {} foreign): given the ped's {} body pieces ({} outfit accessories dropped), {} now; the overlays are kept",
                 lead.name,
                 ids[0],
                 held,
                 base.len(),
                 outsiders.len(),
-                want.len(),
+                target.len(),
+                dropped,
                 now.len()
             ));
         }
@@ -2530,6 +2579,7 @@ unsafe extern "C" fn create_entered(_regs: *mut Regs) {
     if let Ok(mut seen) = COMPOSED_SEEN.lock() {
         seen.clear();
     }
+    SWAPPED_THIS_SESSION.store(false, Relaxed);
     VIEW_SAID.store(0, Relaxed);
     HAIR_SAID.store(0, Relaxed);
     for lead in &LEADS {
@@ -2613,6 +2663,7 @@ unsafe extern "C" fn tick(_regs: *mut Regs) {
             if let Ok(mut seen) = COMPOSED_SEEN.lock() {
                 seen.clear();
             }
+            SWAPPED_THIS_SESSION.store(true, Relaxed);
         }
         // Another character with Body: Theirs would need a load (the ped is the character's
         // model). Give the body back so swaps stay live; if the ped is still the character's
